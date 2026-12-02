@@ -1,0 +1,271 @@
+# Karpenter alert rules for Amazon Managed Service for Prometheus (Prometheus rule file format).
+# Thresholds are starting points. Adjust the job, namespace and container matchers and the
+# terminationGracePeriod and expireAfter thresholds to match your install.
+groups:
+  - name: karpenter.core
+    rules:
+      - alert: KarpenterClusterStateUnsynced
+        expr: max(karpenter_cluster_state_unsynced_time_seconds) > 300
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: Karpenter cluster state has not synced for over 5 minutes, so provisioning and disruption are paused.
+      - alert: KarpenterPodsWaitingForCapacity
+        expr: max(karpenter_pods_provisioning_unbound_time_seconds) > 900
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: A pod Karpenter is provisioning for has waited more than 15 minutes for a node.
+      - alert: KarpenterNoLeader
+        expr: sum(leader_election_master_status{job="karpenter", name="karpenter-leader-election"}) < 1 or absent(leader_election_master_status{job="karpenter"})
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: No Karpenter replica holds the leader lease, so nothing is being provisioned or disrupted.
+      - alert: KarpenterNodeRegistrationUnhealthy
+        expr: max by (name) (operator_nodepool_status_condition_count{type="NodeRegistrationHealthy", status="False"}) > 0
+        for: 15m
+        labels: { severity: page }
+        annotations:
+          summary: Nodes launched for NodePool {{ $labels.name }} are failing to join the cluster.
+      - alert: KarpenterControllerHung
+        expr: max by (controller) (workqueue_unfinished_work_seconds{job="karpenter", controller=~"provisioner|disruption|disruption.queue|eviction-queue|node.termination|nodeclaim.lifecycle"}) > 900
+        for: 15m
+        labels: { severity: page }
+        annotations:
+          summary: Karpenter controller {{ $labels.controller }} has had work in progress for over 15 minutes.
+  - name: karpenter.provisioning
+    rules:
+      - alert: KarpenterPodsUnschedulable
+        expr: min_over_time(karpenter_scheduler_unschedulable_pods_count{controller="provisioner"}[15m]) > 0
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter has found pods no NodePool can satisfy for over 30 minutes.
+      - alert: KarpenterPodsUndecided
+        expr: max(karpenter_pods_provisioning_scheduling_undecided_time_seconds) > 300
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter has seen a pending pod but not decided where to place it for over 5 minutes.
+      - alert: KarpenterNodePoolNearLimit
+        expr: max by (nodepool, resource_type) (karpenter_nodepools_usage / karpenter_nodepools_limit) > 0.9
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: NodePool {{ $labels.nodepool }} is above 90% of its {{ $labels.resource_type }} limit.
+  - name: karpenter.launch
+    rules:
+      - record: karpenter:nodeclaim_initialized_seconds:p95
+        expr: histogram_quantile(0.95, sum by (le) (rate(operator_nodeclaim_status_condition_transition_seconds_bucket{type="Initialized", status="Unknown", to_status="True"}[30m])))
+      - alert: KarpenterNodeClaimsSlowToInitialize
+        expr: |
+          karpenter:nodeclaim_initialized_seconds:p95 > 600
+          and on() sum(increase(operator_nodeclaim_status_condition_transition_seconds_count{type="Initialized", status="Unknown", to_status="True"}[30m])) >= 5
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: The 95th percentile time from NodeClaim creation to initialized is over 10 minutes.
+      - alert: KarpenterNodeClaimLivenessTimeouts
+        expr: sum by (nodepool, reason) (increase(karpenter_nodeclaims_disrupted_total{reason=~"launch_timeout|registration_timeout"}[30m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter deleted NodeClaims in NodePool {{ $labels.nodepool }} for {{ $labels.reason }}.
+      - alert: KarpenterLaunchErrorRatio
+        expr: |
+          sum(rate(karpenter_cloudprovider_errors_total{method="Create", error!="InsufficientCapacityError"}[15m]))
+            / sum(rate(karpenter_cloudprovider_duration_seconds_count{method="Create"}[15m])) > 0.2
+          and on() sum(increase(karpenter_cloudprovider_duration_seconds_count{method="Create"}[15m])) >= 10
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: More than 20% of cloud provider launch calls are failing for reasons other than capacity.
+      - alert: KarpenterInsufficientCapacity
+        expr: sum by (nodepool) (increase(karpenter_nodeclaims_disrupted_total{reason="insufficient_capacity"}[30m])) > 10
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: NodePool {{ $labels.nodepool }} keeps hitting insufficient capacity.
+  - name: karpenter.disruption
+    rules:
+      - alert: KarpenterNodeClaimStuckTerminating
+        expr: max by (name, karpenter_sh_nodepool) (operator_nodeclaim_termination_current_time_seconds) > 3600
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: NodeClaim {{ $labels.name }} has been terminating for over an hour.
+      - alert: KarpenterEvictionsBlockedByPDB
+        expr: |
+          sum(increase(karpenter_pods_eviction_requests_total{code="429"}[30m])) > 0
+          and on() max(operator_nodeclaim_termination_current_time_seconds) > 1800
+        for: 30m
+        labels: { severity: ticket }
+        annotations:
+          summary: PodDisruptionBudgets are blocking Karpenter from draining a node.
+      - alert: KarpenterDisruptionBudgetExhausted
+        expr: |
+          max by (nodepool, reason) (karpenter_nodepools_allowed_disruptions - karpenter_nodepools_nodes_consuming_budgets) <= 0
+          and on(reason) max by (reason) (karpenter_voluntary_disruption_eligible_nodes) > 0
+        for: 6h
+        labels: { severity: ticket }
+        annotations:
+          summary: NodePool {{ $labels.nodepool }} has had no {{ $labels.reason }} disruption budget for 6 hours while nodes are eligible.
+      - alert: KarpenterDisruptionQueueFailures
+        expr: sum by (reason, decision) (increase(karpenter_voluntary_disruption_queue_failures_total[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter abandoned {{ $labels.reason }} disruptions in the last hour.
+      - alert: KarpenterDisruptionChurn
+        expr: |
+          sum(increase(karpenter_nodeclaims_disrupted_total{reason=~"empty|underutilized|drifted"}[1h]))
+            / max(karpenter_cluster_state_node_count) > 0.25
+        for: 1h
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter disrupted more than a quarter of the cluster's nodes in the last hour.
+      - alert: KarpenterTerminationGracePeriodNearlyElapsed
+        expr: max by (name, karpenter_sh_nodepool) (operator_nodeclaim_termination_current_time_seconds) > 0.9 * 86400
+        labels: { severity: ticket }
+        annotations:
+          summary: NodeClaim {{ $labels.name }} is close to its terminationGracePeriod, after which Karpenter deletes its pods regardless of PDBs.
+  - name: karpenter.controller
+    rules:
+      - alert: KarpenterRestarting
+        expr: sum(increase(kube_pod_container_status_restarts_total{container="controller", namespace="kube-system"}[1h])) > 2
+        labels: { severity: ticket }
+        annotations:
+          summary: The Karpenter controller restarted more than twice in the last hour.
+      - alert: KarpenterOOMKilled
+        expr: max(kube_pod_container_status_last_terminated_reason{container="controller", namespace="kube-system", reason="OOMKilled"}) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: The Karpenter controller was last terminated for running out of memory.
+      - alert: KarpenterReconcileErrorRatio
+        expr: |
+          sum by (controller) (rate(controller_runtime_reconcile_errors_total{job="karpenter"}[15m]))
+            / sum by (controller) (rate(controller_runtime_reconcile_total{job="karpenter"}[15m])) > 0.1
+          and sum by (controller) (increase(controller_runtime_reconcile_total{job="karpenter"}[15m])) >= 20
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter controller {{ $labels.controller }} is failing more than 10% of reconciles.
+      - alert: KarpenterReconcilePanics
+        expr: sum by (controller) (increase(controller_runtime_reconcile_panics_total{job="karpenter"}[30m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter controller {{ $labels.controller }} panicked.
+      - alert: KarpenterKubeAPIThrottled
+        expr: |
+          sum(rate(client_go_request_total{job="karpenter", code="429"}[5m]))
+            - (sum(rate(karpenter_pods_eviction_requests_total{job="karpenter", code="429"}[5m])) or vector(0)) > 0
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: The Kubernetes API server is rate limiting Karpenter.
+  - name: karpenter.should-be-zero
+    rules:
+      - alert: KarpenterNodeClaimsGarbageCollected
+        expr: sum by (nodepool) (increase(karpenter_nodeclaims_disrupted_total{reason="garbage_collected"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Instances for NodePool {{ $labels.nodepool }} disappeared without Karpenter removing them.
+      - alert: KarpenterLaunchNodeClassNotReady
+        expr: sum by (nodepool) (increase(karpenter_nodeclaims_disrupted_total{reason="nodeclass_not_ready"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter tried to launch for NodePool {{ $labels.nodepool }} against a NodeClass that isn't ready.
+      - alert: KarpenterForcefulTerminationMode
+        expr: sum by (nodepool) (increase(karpenter_nodeclaims_disrupted_total{termination_mode="forceful"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: NodeClaims in NodePool {{ $labels.nodepool }} were terminated without draining because terminationGracePeriod is 0.
+      - alert: KarpenterNodeClaimInconsistent
+        expr: max by (name, karpenter_sh_nodepool) (operator_nodeclaim_status_condition_count{type="ConsistentStateFound", status="False"}) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: NodeClaim {{ $labels.name }} failed Karpenter's consistency check against its node.
+      - alert: KarpenterNodePoolNotReady
+        expr: max by (name, type) (operator_nodepool_status_condition_count{type=~"Ready|ValidationSucceeded", status="False"}) > 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: NodePool {{ $labels.name }} has {{ $labels.type }}=False, so Karpenter won't launch for it.
+      - alert: KarpenterPodsIgnored
+        expr: min_over_time(karpenter_scheduler_ignored_pods_count[15m]) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter is ignoring pending pods it considers invalid.
+      - alert: KarpenterNodesDeletedOutsideDisruption
+        expr: sum(increase(karpenter_pods_drained_total{reason="Forceful Termination"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Pods were drained from nodes that were deleted directly rather than through Karpenter disruption.
+      - alert: KarpenterEvictionServerErrors
+        expr: sum(increase(karpenter_pods_eviction_requests_total{code="500"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Evictions are failing with HTTP 500, often a pod covered by more than one PDB.
+      - alert: KarpenterDriftBackoff
+        expr: sum by (nodepool) (increase(karpenter_voluntary_disruption_drift_backoffs_total[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Drift replacements for NodePool {{ $labels.nodepool }} keep failing, so Karpenter is backing off.
+      - alert: KarpenterConsolidationTimeouts
+        expr: sum by (consolidation_type) (increase(karpenter_voluntary_disruption_consolidation_timeouts_total[1h])) > 3
+        labels: { severity: ticket }
+        annotations:
+          summary: The {{ $labels.consolidation_type }} consolidation search keeps running out of time.
+      - alert: KarpenterCostTrackerErrors
+        expr: sum by (nodepool) (increase(karpenter_nodepools_cost_tracker_errors_total[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter can't price nodes in NodePool {{ $labels.nodepool }}.
+      - alert: KarpenterRebootFailures
+        expr: sum by (result) (increase(karpenter_nodes_reboots_total{result!="succeeded"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Node reboots ended with {{ $labels.result }}.
+      - alert: KarpenterTerminalReconcileErrors
+        expr: sum by (controller) (increase(controller_runtime_terminal_reconcile_errors_total{job="karpenter"}[1h]) + increase(controller_runtime_reconcile_timeouts_total{job="karpenter"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Karpenter controller {{ $labels.controller }} hit a terminal error or a reconcile timeout.
+      - alert: KarpenterNodesPastExpiry
+        expr: max by (node_name, nodepool) (karpenter_nodes_current_lifetime_seconds) > (30 + 1) * 86400   # expireAfter 30d plus terminationGracePeriod 1d
+        labels: { severity: ticket }
+        annotations:
+          summary: Node {{ $labels.node_name }} has outlived its NodePool's expireAfter.
+  - name: karpenter.aws.should-be-zero
+    rules:
+      - alert: KarpenterAWSLaunchConfigErrors
+        expr: sum by (reason) (increase(karpenter_cloudprovider_instance_launch_failures_total{reason=~"Unauthorized|InvalidAMIID|AMINotFound|LaunchTemplateNotFound|InstanceProfileNameInvalid|SecurityGroupSubnetVPCMismatch|UserDataSizeLimitExceeded"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: EC2 launches are failing with {{ $labels.reason }}, a configuration or permission error.
+      - alert: KarpenterAWSLaunchQuotaErrors
+        expr: sum by (reason, zone) (increase(karpenter_cloudprovider_instance_launch_failures_total{reason=~"VCPULimitExceeded|SpotQuotaExceeded|InsufficientFreeAddressesInSubnet"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: EC2 launches in {{ $labels.zone }} are failing with {{ $labels.reason }}.
+      - alert: KarpenterAWSTerminationFailures
+        expr: sum by (zone) (increase(karpenter_cloudprovider_instance_termination_failures_total[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: EC2 refused to terminate instances in {{ $labels.zone }}.
+      - alert: KarpenterAWSNodeClassNotReady
+        expr: max by (name) (operator_ec2nodeclass_status_condition_count{type="Ready", status="False"}) > 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: EC2NodeClass {{ $labels.name }} is not ready.
+      - alert: KarpenterAWSUserDataNearLimit
+        expr: max by (nodeclass) (karpenter_ec2nodeclasses_userdata_bytes) > 14745
+        labels: { severity: ticket }
+        annotations:
+          summary: User data for EC2NodeClass {{ $labels.nodeclass }} is close to EC2's 16 KB limit.
+      - alert: KarpenterAWSInterruptionsUnhandled
+        expr: (sum(increase(karpenter_interruption_received_messages_total[1h])) - sum(increase(karpenter_interruption_deleted_messages_total[1h]))) > 0
+        for: 1h
+        labels: { severity: ticket }
+        annotations:
+          summary: Interruption messages are being received but not handled.
