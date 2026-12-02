@@ -1,0 +1,29 @@
+global:
+  scrape_interval: 30s
+  external_labels:
+    cluster: ${CLUSTER_NAME}
+scrape_configs:
+  # Karpenter controller metrics, from the http-metrics port of the karpenter Service.
+  - job_name: karpenter
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+            - ${KARPENTER_NAMESPACE}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_endpoints_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: karpenter;http-metrics
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+  # kube-state-metrics, for controller restarts and out-of-memory kills.
+  - job_name: kube-state-metrics
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+            - kube-system
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_endpoints_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: kube-state-metrics;http

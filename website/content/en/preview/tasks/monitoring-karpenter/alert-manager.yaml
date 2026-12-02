@@ -1,0 +1,15 @@
+alertmanager_config: |
+  route:
+    receiver: sns
+    group_by: [alertname, nodepool]
+    group_wait: 30s
+    repeat_interval: 4h
+  receivers:
+    - name: sns
+      sns_configs:
+        - topic_arn: ${ALERT_TOPIC_ARN}
+          sigv4:
+            region: ${AWS_DEFAULT_REGION}
+          subject: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity }})'
+          attributes:
+            severity: '{{ .CommonLabels.severity }}'
