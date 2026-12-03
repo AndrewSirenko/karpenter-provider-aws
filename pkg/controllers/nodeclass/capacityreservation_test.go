@@ -206,6 +206,14 @@ var _ = Describe("NodeClass Capacity Reservation Reconciler", func() {
 			return cr.ID
 		})).To(ContainElements("cr-m5.large-1a-2"))
 	})
+	It("should resolve no capacity reservations, open ones included, without selector terms", func() {
+		nodeClass.Spec.CapacityReservationSelectorTerms = nil
+		ExpectApplied(ctx, env.Client, nodeClass)
+		ExpectObjectReconciled(ctx, env.Client, controller, nodeClass)
+		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+		Expect(nodeClass.StatusConditions().Get(v1.ConditionTypeCapacityReservationsReady).IsTrue()).To(BeTrue())
+		Expect(nodeClass.Status.CapacityReservations).To(BeEmpty())
+	})
 	It("should resolve capacity reservations by instance match criteria 'open'", func() {
 		nodeClass.Spec.CapacityReservationSelectorTerms = append(nodeClass.Spec.CapacityReservationSelectorTerms, v1.CapacityReservationSelectorTerm{
 			InstanceMatchCriteria: "open",

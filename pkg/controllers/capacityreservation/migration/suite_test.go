@@ -739,6 +739,9 @@ var _ = Describe("Capacity Reservation Migration Controller", func() {
 			Entry("reservation-id NotIn the target", func(n string) *corev1.Pod {
 				return coretest.Pod(coretest.PodOptions{NodeName: n, NodeRequirements: []corev1.NodeSelectorRequirement{{Key: corecloudprovider.ReservationIDLabel, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"cr-1"}}}})
 			}, false),
+			Entry("reservation-type NotIn default", func(n string) *corev1.Pod {
+				return coretest.Pod(coretest.PodOptions{NodeName: n, NodeRequirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelCapacityReservationType, Operator: corev1.NodeSelectorOpNotIn, Values: []string{string(v1.CapacityReservationTypeDefault)}}}})
+			}, false),
 			Entry("reservation-type capacity-block", func(n string) *corev1.Pod {
 				return coretest.Pod(coretest.PodOptions{NodeName: n, NodeSelector: map[string]string{v1.LabelCapacityReservationType: string(v1.CapacityReservationTypeCapacityBlock)}})
 			}, false),
@@ -1147,6 +1150,91 @@ var _ = Describe("Capacity Reservation Migration Controller", func() {
 			ExpectSingletonReconciled(ctx, controller)
 			Expect(recorder.Calls(migration.EventReasonFailed)).To(Equal(0))
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
+		})
+	})
+
+	Context("Invariants", func() {
+		It("should never replace, delete or evict while moving a node into a reservation and then into another", func() {
+			cr1, cr2 := reservation("cr-1", 2), reservation("cr-2", 2)
+			setReservations([]ec2types.CapacityReservation{cr1}, cr1)
+			nc, node, id := makeNode()
+			pod := coretest.Pod(coretest.PodOptions{NodeName: node.Name})
+			ExpectApplied(ctx, env.Client, pod)
+			ncUID, nodeUID, podUID := ExpectExists(ctx, env.Client, nc).UID, ExpectExists(ctx, env.Client, node).UID, ExpectExists(ctx, env.Client, pod).UID
+
+			ExpectSingletonReconciled(ctx, controller)
+			cover(id)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-1")
+
+			// cr-1 is canceled: EC2 drops coverage, the node is on-demand again, and another reservation is selected.
+			inst := ec2Instance(id)
+			inst.CapacityReservationId = nil
+			awsEnv.EC2API.Instances.Store(id, inst)
+			setReservations([]ec2types.CapacityReservation{cr2}, cr2)
+			ExpectSingletonReconciled(ctx, capacityTypeController)
+			expectOnDemand(nc, node)
+			ExpectSingletonReconciled(ctx, controller)
+			cover(id)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-2")
+
+			Expect(modifyCalls()).To(Equal(2))
+			Expect(awsEnv.EC2API.TerminateInstancesBehavior.Calls()).To(Equal(0))
+			Expect(awsEnv.EC2API.CreateFleetBehavior.Calls()).To(Equal(0))
+			nc, node, pod = ExpectExists(ctx, env.Client, nc), ExpectExists(ctx, env.Client, node), ExpectExists(ctx, env.Client, pod)
+			Expect([]any{nc.UID, node.UID, pod.UID}).To(Equal([]any{ncUID, nodeUID, podUID}))
+			Expect(nc.DeletionTimestamp.IsZero() && node.DeletionTimestamp.IsZero() && pod.DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(pod.Spec.NodeName).To(Equal(node.Name))
+			Expect(node.Spec.Taints).ToNot(ContainElement(migration.MigrationTaint))
+		})
+		DescribeTable("should always send capacity-reservations-only with the target, so older releases still classify the node reserved",
+			func(instance func(*ec2types.Instance)) {
+				cr := reservation("cr-1", 2)
+				setReservations([]ec2types.CapacityReservation{cr}, cr)
+				makeNode(nodeOpts{instance: instance})
+				ExpectSingletonReconciled(ctx, controller)
+				Expect(modifyCalls()).To(Equal(1))
+				spec := awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.CalledWithInput.Pop().CapacityReservationSpecification
+				Expect(spec.CapacityReservationPreference).To(Equal(ec2types.CapacityReservationPreferenceCapacityReservationsOnly))
+				Expect(lo.FromPtr(spec.CapacityReservationTarget.CapacityReservationId)).To(Equal("cr-1"))
+				Expect(spec.CapacityReservationTarget.CapacityReservationResourceGroupArn).To(BeNil())
+			},
+			Entry("on-demand", func(*ec2types.Instance) {}),
+			Entry("orphaned", func(i *ec2types.Instance) {
+				i.CapacityReservationSpecification = &ec2types.CapacityReservationSpecificationResponse{
+					CapacityReservationPreference: ec2types.CapacityReservationPreferenceCapacityReservationsOnly,
+					CapacityReservationTarget:     &ec2types.CapacityReservationTargetResponse{CapacityReservationId: lo.ToPtr("cr-dead")},
+				}
+			}),
+		)
+		It("should not move a node into an open reservation its EC2NodeClass doesn't select", func() {
+			open := reservation("cr-open", 5, func(cr *ec2types.CapacityReservation) { cr.InstanceMatchCriteria = ec2types.InstanceMatchCriteriaOpen })
+			awsEnv.EC2API.DescribeCapacityReservationsOutput.Set(&ec2.DescribeCapacityReservationsOutput{CapacityReservations: []ec2types.CapacityReservation{open}})
+			awsEnv.CapacityReservationCache.Flush()
+			Expect(nodeClass.Spec.CapacityReservationSelectorTerms).To(BeEmpty())
+			Expect(nodeClass.Status.CapacityReservations).To(BeEmpty())
+			nc, node, _ := makeNode()
+			for range 3 {
+				ExpectSingletonReconciled(ctx, controller)
+				awsEnv.Clock.Step(time.Minute)
+			}
+			Expect(modifyCalls()).To(Equal(0))
+			expectOnDemand(nc, node)
+		})
+		It("should keep a node labeled on-demand until EC2 reports it covered, then relabel it on the next pass", func() {
+			cr := reservation("cr-1", 2)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc, node, id := makeNode()
+			for range 5 {
+				ExpectSingletonReconciled(ctx, controller)
+				ExpectSingletonReconciled(ctx, capacityTypeController)
+				expectOnDemand(nc, node)
+				awsEnv.Clock.Step(time.Minute)
+			}
+			cover(id)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-1")
 		})
 	})
 })
