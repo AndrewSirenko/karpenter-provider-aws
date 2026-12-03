@@ -172,8 +172,8 @@ func RegisterTests() bool {
 	})
 }
 
-var _ = Describe("Open capacity reservation matching", func() {
-	It("should launch on-demand nodes with EC2's default open matching when the EC2NodeClass selects no reservations", func() {
+var _ = Describe("No capacity reservation selector terms", func() {
+	It("should launch on-demand nodes with preference none when the EC2NodeClass selects no reservations", func() {
 		NodeClass.Spec.CapacityReservationSelectorTerms = nil
 		NodePool.Spec.Template.Spec.Requirements = append(lo.Reject(NodePool.Spec.Template.Spec.Requirements, func(r karpv1.NodeSelectorRequirementWithMinValues, _ int) bool {
 			return r.Key == karpv1.CapacityTypeLabelKey || r.Key == corev1.LabelOSStable
@@ -185,6 +185,8 @@ var _ = Describe("Open capacity reservation matching", func() {
 		Env.ExpectCreated(NodePool, NodeClass, pod)
 		Env.EventuallyExpectHealthy(pod)
 		node := Env.ExpectCreatedNodeCount("==", 1)[0]
-		Expect(Env.GetInstance(node.Name).CapacityReservationSpecification.CapacityReservationPreference).To(Equal(ec2types.CapacityReservationPreferenceOpen))
+		instance := Env.GetInstance(node.Name)
+		Expect(instance.CapacityReservationSpecification.CapacityReservationPreference).To(Equal(ec2types.CapacityReservationPreferenceNone))
+		Expect(instance.CapacityReservationId).To(BeNil())
 	})
 })
