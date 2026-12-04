@@ -12,7 +12,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package migration
+package capacitytype
 
 import (
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
@@ -32,12 +32,15 @@ const (
 
 	caseOnDemand = "on_demand"
 	caseOrphaned = "orphaned"
+	caseAdopted  = "adopted"
 
 	reasonPreferenceOpen       = "preference_open"
 	reasonPodIncompatible      = "pod_incompatible"
 	reasonNodePoolIncompatible = "nodepool_incompatible"
 	reasonNoCapacity           = "no_capacity"
 	reasonNoCompatibleCR       = "no_compatible_cr"
+	reasonStandalone           = "standalone"
+	reasonEmpty                = "empty"
 )
 
 var (
@@ -58,6 +61,7 @@ var (
 		Values: []opmetrics.Value{
 			{Name: caseOnDemand, Help: "An on-demand node with no capacity reservation target."},
 			{Name: caseOrphaned, Help: "A node whose targeted capacity reservation expired or was canceled."},
+			{Name: caseAdopted, Help: "A node covered by a move Karpenter didn't make, or made before a restart."},
 		},
 	}
 	reservationIDLabel = opmetrics.Label{
@@ -73,6 +77,8 @@ var (
 			{Name: reasonNodePoolIncompatible, Help: "The NodePool requirements don't allow the reserved labels."},
 			{Name: reasonNoCapacity, Help: "Every compatible capacity reservation is full."},
 			{Name: reasonNoCompatibleCR, Help: "No capacity reservation selected by the EC2NodeClass matches the instance."},
+			{Name: reasonStandalone, Help: "The NodeClaim has no NodePool."},
+			{Name: reasonEmpty, Help: "The node is empty and consolidatable, so consolidation is about to remove it."},
 		},
 	}
 
@@ -93,7 +99,7 @@ var (
 			Namespace: metrics.Namespace,
 			Subsystem: subsystem,
 			Name:      "completed_total",
-			Help:      "Number of nodes relabeled reserved after EC2 reported them covered by the target capacity reservation.",
+			Help:      "Number of nodes relabeled reserved after EC2 reported them covered by a capacity reservation.",
 		},
 		[]opmetrics.Label{caseLabel},
 		opmetrics.Alpha,
@@ -126,7 +132,7 @@ var (
 			Namespace: metrics.Namespace,
 			Subsystem: subsystem,
 			Name:      "coverage_duration_seconds",
-			Help:      "Time from re-targeting a node at a capacity reservation to EC2 reporting it covered.",
+			Help:      "Time from a free slot in a compatible capacity reservation being usable by a node to the node being covered. Moves Karpenter didn't make aren't observed.",
 			Buckets:   []float64{30, 60, 120, 300, 600, 900, 1200, 1500, 1800, 3600, 7200},
 		},
 		[]opmetrics.Label{},

@@ -12,13 +12,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package migration
+package capacitytype
 
 import (
 	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
 )
@@ -29,6 +30,7 @@ const (
 	EventReasonFailed       = "CapacityReservationMigrationFailed"
 	EventReasonStalled      = "CapacityReservationMigrationStalled"
 	EventReasonNotRelabeled = "CapacityReservationMigrationNotRelabeled"
+	EventReasonUnauthorized = "CapacityReservationMigrationUnauthorized"
 )
 
 func startedEvent(nc *karpv1.NodeClaim, reservationID string) events.Event {
@@ -79,5 +81,16 @@ func notRelabeledEvent(nc *karpv1.NodeClaim, reservationID, reason string) event
 		Reason:         EventReasonNotRelabeled,
 		Message:        fmt.Sprintf("Instance is covered by capacity reservation %s but left labeled on-demand: %s", reservationID, reason),
 		DedupeValues:   []string{string(nc.UID), reservationID},
+	}
+}
+
+func unauthorizedEvent(obj client.Object, pause time.Duration) events.Event {
+	return events.Event{
+		InvolvedObject: obj,
+		Type:           corev1.EventTypeWarning,
+		Reason:         EventReasonUnauthorized,
+		Message:        fmt.Sprintf("Missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing in-place capacity reservation migration for %s", pause),
+		DedupeValues:   []string{string(obj.GetUID())},
+		DedupeTimeout:  pause,
 	}
 }

@@ -16,36 +16,123 @@ package capacitytype
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	"github.com/awslabs/operatorpkg/reconciler"
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/awslabs/operatorpkg/singleton"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/workqueue"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
+	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
+
+	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
+	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/capacityreservation"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/instance"
+	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
 
-type Controller struct {
-	cp         cloudprovider.CloudProvider
-	kubeClient client.Client
+const (
+	pollInterval          = time.Minute
+	pendingRequeue        = 5 * time.Second
+	maxModifyCallsPerPass = 10
+	stallThreshold        = 30 * time.Minute
+	initialBackoff        = 5 * time.Minute
+	maxBackoff            = time.Hour
+	unauthorizedBackoff   = 10 * time.Minute
+	// DescribeInstances can lag a Modify, so a missing target isn't trusted until this long after the call.
+	modifyVisibilityGrace = 5 * time.Minute
+	// minRemainingLifetime skips reservations about to end. EC2 ends a reservation up to an hour after its end date,
+	// and a move into one that ends soon only flips the node's labels twice.
+	minRemainingLifetime = time.Hour
+)
+
+// CoveragePollDelay is how long after a pass's Modify calls the controller re-reads the moved instances. EC2 usually
+// covers a re-targeted instance within about 2 seconds, so most moves are relabeled in the pass that made them.
+var CoveragePollDelay = 3 * time.Second
+
+// MigrationTaint keeps new pods off a node between the pod compatibility check and the Modify call. It's removed as
+// soon as Modify returns, and any copy found at the start of a pass is stale and removed.
+var MigrationTaint = corev1.Taint{Key: v1.TaintKeyCapacityReservationMigration, Effect: corev1.TaintEffectNoSchedule}
+
+// serverErrorCodes are EC2 faults after which a Modify may still have been applied.
+var serverErrorCodes = sets.New("InternalError", "InternalFailure", "ServiceUnavailable", "Unavailable", "RequestTimeout", "RequestExpired")
+
+// MigrationEnabled reports whether the controller may re-target instances; it needs core ReservedCapacity for reserved
+// offerings and labels. Relabeling and cleanup run either way.
+func MigrationEnabled(ctx context.Context) bool {
+	return options.FromContext(ctx).FeatureGates.ReservedCapacityMigration && coreoptions.FromContext(ctx).FeatureGates.ReservedCapacity
 }
 
-func NewController(kubeClient client.Client, cp cloudprovider.CloudProvider) *Controller {
+type backoffEntry struct {
+	next  time.Time
+	delay time.Duration
+}
+
+// move is a re-target this controller made, kept in memory for metrics.
+type move struct {
+	caseLabel   string
+	usableSince time.Time
+}
+
+// Controller is the only writer of reservation state for registered NodeClaims and their Nodes: the capacity type and
+// reservation labels, the migration annotations and the migration taint. Each pass works from one DescribeInstances
+// snapshot. It demotes nodes EC2 no longer covers, relabels nodes EC2 covers, and, with the ReservedCapacityMigration
+// gate, re-targets on-demand and orphaned instances at a capacity reservation their EC2NodeClass selects.
+type Controller struct {
+	clk              clock.Clock
+	kubeClient       client.Client
+	cloudProvider    cloudprovider.CloudProvider
+	instanceProvider instance.Provider
+	crProvider       capacityreservation.Provider
+	recorder         events.Recorder
+
+	backoff           map[string]backoffEntry
+	moves             map[string]move
+	usableSince       map[string]time.Time
+	unauthorizedUntil time.Time
+}
+
+func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, instanceProvider instance.Provider,
+	crProvider capacityreservation.Provider, recorder events.Recorder) *Controller {
 	return &Controller{
-		cp:         cp,
-		kubeClient: kubeClient,
+		clk:              clk,
+		kubeClient:       kubeClient,
+		cloudProvider:    cloudProvider,
+		instanceProvider: instanceProvider,
+		crProvider:       crProvider,
+		recorder:         recorder,
+		backoff:          map[string]backoffEntry{},
+		moves:            map[string]move{},
+		usableSince:      map[string]time.Time{},
 	}
 }
 
@@ -60,64 +147,309 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Complete(singleton.AsReconciler(c))
 }
 
-func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
-	ctx = injection.WithControllerName(ctx, c.Name())
-	// List NodeClaims before instances so a reserved label written after an older instance snapshot is never demoted.
-	ncs := &karpv1.NodeClaimList{}
-	if err := c.kubeClient.List(ctx, ncs); err != nil {
-		return reconciler.Result{}, fmt.Errorf("listing nodeclaims, %w", err)
-	}
-	cpNodeClaims, err := c.cp.List(ctx)
-	if err != nil {
-		return reconciler.Result{}, fmt.Errorf("listing instance types, %w", err)
-	}
-	providerIDsToCPNodeClaims := lo.SliceToMap(cpNodeClaims, func(nc *karpv1.NodeClaim) (string, *karpv1.NodeClaim) {
-		return nc.Status.ProviderID, nc
-	})
-	updatedNodeClaims := sets.New[string]()
-	var errs []error
-	for i := range ncs.Items {
-		cpNC, ok := providerIDsToCPNodeClaims[ncs.Items[i].Status.ProviderID]
-		if !ok {
-			continue
-		}
-		updated, err := c.syncCapacityType(ctx, cpNC.Labels[karpv1.CapacityTypeLabelKey], &ncs.Items[i])
-		if err != nil {
-			errs = append(errs, err)
-		}
-		if updated {
-			updatedNodeClaims.Insert(ncs.Items[i].Name)
-		}
-	}
-	if len(updatedNodeClaims) != 0 {
-		log.FromContext(ctx).WithValues("NodeClaims", lo.Map(updatedNodeClaims.UnsortedList(), func(name string, _ int) klog.ObjectRef {
-			return klog.KRef("", name)
-		})).V(1).Info("updated capacity type for nodeclaims")
-	}
-	if len(errs) != 0 {
-		if lo.EveryBy(errs, func(err error) bool { return errors.IsConflict(err) }) {
-			return reconciler.Result{Requeue: true}, nil
-		}
-		return reconciler.Result{}, multierr.Combine(errs...)
-	}
-	return reconciler.Result{RequeueAfter: time.Minute}, nil
+// pass memoizes API reads for one reconcile.
+type pass struct {
+	nodeClasses map[string]*v1.EC2NodeClass
+	nodePools   map[string]*karpv1.NodePool
+	raw         map[string]map[string]*ec2types.CapacityReservation // nodeclass name -> reservation id -> reservation
+	active      map[string]bool
+	pending     map[string]sets.Set[string]
+	endTimes    map[string]*time.Time // reservation id -> end time, nil if it doesn't end
+	ineligible  map[string]int
+	usable      sets.Set[string] // instances that saw a free compatible slot this pass
+	stalled     int
+	requeue     bool
 }
 
-// syncCapacityType will update the capacity type for the given NodeClaim. This accounts for the fact that capacity
-// reservations will expire, demoting NodeClaims with capacity type "reserved" to "on-demand".
+type candidate struct {
+	nodeClaim    *karpv1.NodeClaim
+	instance     *instance.Instance
+	caseLabel    string
+	reservations []string
+	// reserved is set for a node still labeled reserved whose reservation is gone. It's demoted unless re-targeted and
+	// covered in this pass.
+	reserved bool
+}
+
+func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
+	ctx = injection.WithControllerName(ctx, c.Name())
+	nodeClaims, err := nodeclaimutils.ListManaged(ctx, c.kubeClient, c.cloudProvider)
+	if err != nil {
+		return reconciler.Result{}, fmt.Errorf("listing nodeclaims, %w", err)
+	}
+	instances, err := c.instanceProvider.List(ctx)
+	if err != nil {
+		return reconciler.Result{}, fmt.Errorf("listing instances, %w", err)
+	}
+	byID := lo.KeyBy(instances, func(i *instance.Instance) string { return i.ID })
+	p := &pass{
+		nodeClasses: map[string]*v1.EC2NodeClass{},
+		nodePools:   map[string]*karpv1.NodePool{},
+		raw:         map[string]map[string]*ec2types.CapacityReservation{},
+		active:      map[string]bool{},
+		pending:     map[string]sets.Set[string]{},
+		endTimes:    map[string]*time.Time{},
+		ineligible:  map[string]int{},
+		usable:      sets.New[string](),
+	}
+	c.prune(byID)
+	migrating := MigrationEnabled(ctx)
+
+	// The taint only lives inside a pass, so any copy left from an earlier pass, release or gate setting is stale.
+	errs := c.removeStaleTaints(ctx)
+	var candidates []*candidate
+	for _, nc := range nodeClaims {
+		cand, err := c.reconcileNodeClaim(ctx, p, nc, byID, migrating)
+		if err != nil {
+			errs = append(errs, serrors.Wrap(err, "NodeClaim", klog.KObj(nc)))
+			continue
+		}
+		if cand != nil {
+			candidates = append(candidates, cand)
+		}
+	}
+	// Publish the ledger before selection so the scheduler and our budget both see in-flight migrations.
+	c.crProvider.SetPendingMigrations(p.pending)
+
+	// Orphaned nodes first since they're at drift risk, then oldest first.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].caseLabel != candidates[j].caseLabel {
+			return candidates[i].caseLabel == caseOrphaned
+		}
+		ti, tj := candidates[i].nodeClaim.CreationTimestamp, candidates[j].nodeClaim.CreationTimestamp
+		if !ti.Equal(&tj) {
+			return ti.Before(&tj)
+		}
+		return candidates[i].nodeClaim.Name < candidates[j].nodeClaim.Name
+	})
+	errs = append(errs, c.migrate(ctx, p, candidates)...)
+	c.publishGauges(p)
+
+	// Errors are per node, so one object we can't patch doesn't slow the pass down for every other node.
+	errs = lo.Compact(errs)
+	for _, err := range errs {
+		if errors.IsConflict(err) {
+			p.requeue = true
+			continue
+		}
+		log.FromContext(ctx).Error(err, "failed reconciling capacity reservation state")
+	}
+	if p.requeue {
+		return reconciler.Result{RequeueAfter: pendingRequeue}, nil
+	}
+	return reconciler.Result{RequeueAfter: pollInterval}, nil
+}
+
+// reconcileNodeClaim makes the NodeClaim's labels match its instance, advances a pending move, and returns the
+// NodeClaim if it may be re-targeted in this pass.
 //
 //nolint:gocyclo
-func (c *Controller) syncCapacityType(ctx context.Context, capacityType string, nc *karpv1.NodeClaim) (bool, error) {
-	// We won't be able to sync deleting NodeClaims, and there's no real need to either as they're already draining.
+func (c *Controller) reconcileNodeClaim(ctx context.Context, p *pass, nc *karpv1.NodeClaim, byID map[string]*instance.Instance, migrating bool) (*candidate, error) {
+	id, err := utils.ParseInstanceID(nc.Status.ProviderID)
+	if err != nil {
+		// Unlaunched NodeClaims don't hold slots: launches and migrations race for a free slot, first come first served.
+		return nil, nil
+	}
+	inst, ok := byID[id]
+	target := nc.Annotations[v1.AnnotationCapacityReservationMigrationTarget]
+	// A draining or briefly unlisted instance keeps its EC2 target, so its slot stays held.
 	if !nc.DeletionTimestamp.IsZero() {
-		return false, nil
+		if ok && inst.CapacityReservationState.CoveringID == "" {
+			p.hold(target, id)
+		}
+		return nil, nil
+	}
+	if !ok {
+		p.hold(target, id)
+		return nil, nil
+	}
+	switch inst.CapacityType {
+	case karpv1.CapacityTypeSpot:
+		return nil, nil
+	case karpv1.CapacityTypeReserved:
+		return nil, c.reconcileCovered(ctx, p, nc, inst, target)
 	}
 
-	// For now we only account for the case where a reserved NodeClaim becomes an on-demand NodeClaim. This does not
-	// account for on-demand NodeClaims being promoted to reserved since that is not natively supported by Karpenter.
-	if capacityType != karpv1.CapacityTypeOnDemand {
-		return false, nil
+	// EC2 doesn't cover the instance as reserved, so it must not stay labeled reserved past this pass.
+	if target != "" {
+		pending, err := c.reconcilePending(ctx, p, nc, inst, target, migrating)
+		if err != nil || pending {
+			return nil, multierr.Combine(err, c.demote(ctx, nc))
+		}
+	} else if err := c.holdUncovered(ctx, p, inst); err != nil {
+		return nil, multierr.Combine(err, c.demote(ctx, nc))
 	}
+	reserved := nc.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved
+	var cand *candidate
+	if migrating && !c.clk.Now().Before(c.unauthorizedUntil) {
+		cand, err = c.eligible(ctx, p, nc, inst, reserved)
+	}
+	if cand != nil && reserved {
+		// Re-target in this pass instead of demoting first; migrate demotes it if the move doesn't cover it.
+		return cand, nil
+	}
+	// Nodes can still be labeled reserved after their NodeClaim was demoted.
+	if err = multierr.Combine(err, c.demote(ctx, nc)); err != nil {
+		return nil, err
+	}
+	return cand, nil
+}
+
+// reconcileCovered handles an instance EC2 covers as reserved: it relabels the NodeClaim reserved in the covering
+// reservation when that's accurate and compatible, and clears any finished move.
+func (c *Controller) reconcileCovered(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, target string) error {
+	state := inst.CapacityReservationState
+	if nc.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved && nc.Labels[cloudprovider.ReservationIDLabel] == state.CoveringID {
+		if target != "" {
+			c.finish(inst.ID, false)
+			return c.clearTarget(ctx, nc)
+		}
+		return nil
+	}
+	// Only relabel instances covered by their own target, e.g. not through a resource group.
+	if state.TargetID != state.CoveringID {
+		return nil
+	}
+	_, err := c.complete(ctx, p, nc, inst, state.CoveringID, target != "")
+	return err
+}
+
+// reconcilePending advances a move recorded in the annotations, and reports whether it's still pending.
+func (c *Controller) reconcilePending(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, target string, migrating bool) (bool, error) {
+	state := inst.CapacityReservationState
+	if !migrating {
+		// With the gate off nothing advances the ledger, so drop it; the instance's own target still holds its slot.
+		c.finish(inst.ID, false)
+		return false, multierr.Combine(c.clearTarget(ctx, nc), c.holdUncovered(ctx, p, inst))
+	}
+	if state.TargetID != target {
+		if c.withinGrace(nc) {
+			p.hold(target, inst.ID)
+			return true, nil
+		}
+		// The Modify never landed or failed, or something else re-targeted the instance. The instance is the source of truth.
+		c.finish(inst.ID, false)
+		return false, multierr.Combine(c.clearTarget(ctx, nc), c.holdUncovered(ctx, p, inst))
+	}
+	active, err := c.isActive(ctx, p, target)
+	if err != nil {
+		// Stay conservative: an error must not release a slot this instance may hold.
+		p.hold(target, inst.ID)
+		return true, err
+	}
+	if !active {
+		// The target died while pending; this is now the orphaned case.
+		c.finish(inst.ID, false)
+		return false, c.clearTarget(ctx, nc)
+	}
+	p.hold(target, inst.ID)
+	if requestedAt, err := time.Parse(time.RFC3339, nc.Annotations[v1.AnnotationCapacityReservationMigrationRequestedAt]); err == nil {
+		if pendingFor := c.clk.Since(requestedAt); pendingFor > stallThreshold {
+			p.stalled++
+			c.recorder.Publish(stalledEvent(nc, target, pendingFor))
+		}
+	}
+	return true, nil
+}
+
+// holdUncovered holds a slot for an instance whose live target will cover it once a slot frees.
+func (c *Controller) holdUncovered(ctx context.Context, p *pass, inst *instance.Instance) error {
+	state := inst.CapacityReservationState
+	if state.TargetID == "" || state.CoveringID != "" {
+		return nil
+	}
+	active, err := c.isActive(ctx, p, state.TargetID)
+	if err != nil {
+		p.hold(state.TargetID, inst.ID)
+		return err
+	}
+	if active {
+		p.hold(state.TargetID, inst.ID)
+	}
+	return nil
+}
+
+func (c *Controller) withinGrace(nc *karpv1.NodeClaim) bool {
+	requestedAt, err := time.Parse(time.RFC3339, nc.Annotations[v1.AnnotationCapacityReservationMigrationRequestedAt])
+	return err == nil && c.clk.Since(requestedAt) < modifyVisibilityGrace
+}
+
+// complete relabels a NodeClaim covered by id reserved, if the EC2NodeClass selects id and neither the NodePool nor a
+// pod rejects the labels, and reports whether it did. The Nodes go first so a failed NodeClaim patch retries both.
+func (c *Controller) complete(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, id string, tracked bool) (bool, error) {
+	nodes, err := nodeclaimutils.AllNodesForNodeClaim(ctx, c.kubeClient, nc)
+	if err != nil {
+		return false, err
+	}
+	nodeClass, err := c.nodeClass(ctx, p, nc)
+	if err != nil {
+		return false, err
+	}
+	reason := ""
+	if nodeClass == nil || !adoptable(nodeClass, id) {
+		reason = "the reservation is no longer selected by the EC2NodeClass"
+	} else if ids, why, err := c.filterCompatible(ctx, p, nc, nodes, []string{id}); err != nil {
+		return false, err
+	} else if len(ids) == 0 {
+		reason = lo.Ternary(why == "", "the NodePool is gone", strings.ReplaceAll(why, "_", " "))
+	}
+	if tracked || reason == "" {
+		// EC2's count now includes this instance, but our cache won't until its next sync.
+		c.crProvider.MarkMigrated(id, inst.ID)
+	}
+	if reason != "" {
+		// The move can't be undone, so the labels say on-demand; a later pass relabels it once it is compatible.
+		var errs []error
+		if tracked {
+			errs = append(errs, c.clearTarget(ctx, nc))
+			c.recorder.Publish(notRelabeledEvent(nc, id, reason))
+		}
+		c.finish(inst.ID, false)
+		return false, multierr.Combine(append(errs, c.demote(ctx, nc))...)
+	}
+	labels := reservedLabels(id)
+	for _, node := range nodes {
+		if !node.DeletionTimestamp.IsZero() || node.Labels[karpv1.NodeRegisteredLabelKey] != "true" {
+			continue
+		}
+		stored := node.DeepCopy()
+		node.Labels = lo.Assign(node.Labels, labels)
+		if err := c.kubeClient.Patch(ctx, node, client.MergeFrom(stored)); client.IgnoreNotFound(err) != nil {
+			return false, serrors.Wrap(fmt.Errorf("patching node, %w", err), "Node", klog.KObj(node))
+		}
+	}
+	stored := nc.DeepCopy()
+	nc.Labels = lo.Assign(nc.Labels, labels)
+	delete(nc.Annotations, v1.AnnotationCapacityReservationMigrationTarget)
+	delete(nc.Annotations, v1.AnnotationCapacityReservationMigrationRequestedAt)
+	if err := c.kubeClient.Patch(ctx, nc, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, client.IgnoreNotFound(fmt.Errorf("patching nodeclaim, %w", err))
+	}
+	c.finish(inst.ID, true)
+	c.recorder.Publish(completedEvent(nc, id))
+	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc), "capacity-reservation-id", id).Info("relabeled node reserved")
+	return true, nil
+}
+
+// finish forgets a move. When the node was relabeled, it records the latency for moves this controller made, and
+// counts the rest as adopted.
+func (c *Controller) finish(instanceID string, relabeled bool) {
+	m, ok := c.moves[instanceID]
+	delete(c.moves, instanceID)
+	delete(c.usableSince, instanceID)
+	if !relabeled {
+		return
+	}
+	if !ok {
+		MigrationCompletedTotal.Inc(map[string]string{caseLabel.Name: caseAdopted})
+		return
+	}
+	MigrationCoverageDurationSeconds.Observe(c.clk.Since(m.usableSince).Seconds(), map[string]string{})
+	MigrationCompletedTotal.Inc(map[string]string{caseLabel.Name: m.caseLabel})
+}
+
+// demote relabels a NodeClaim and its Nodes on-demand if they are labeled reserved.
+func (c *Controller) demote(ctx context.Context, nc *karpv1.NodeClaim) error {
 	updated := false
 	if nc.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
 		stored := nc.DeepCopy()
@@ -126,28 +458,18 @@ func (c *Controller) syncCapacityType(ctx context.Context, capacityType string, 
 			delete(nc.Labels, label)
 		}
 		if err := c.kubeClient.Patch(ctx, nc, client.MergeFrom(stored)); client.IgnoreNotFound(err) != nil {
-			return false, serrors.Wrap(fmt.Errorf("patching nodeclaim, %w", err), "NodeClaim", klog.KObj(nc))
+			return fmt.Errorf("patching nodeclaim, %w", err)
 		}
 		updated = true
 	}
-
-	// If the reservation expired before the NodeClaim became registered, there may not be a Node on the cluster. Note
-	// that there should never be duplicate Nodes for a given NodeClaim, but handling this user-induced error is more
-	// straightforward than handling the duplicate error.
+	// If the reservation expired before the NodeClaim became registered, there may not be a Node on the cluster.
 	nodes, err := nodeclaimutils.AllNodesForNodeClaim(ctx, c.kubeClient, nc)
 	if err != nil {
-		return false, serrors.Wrap(fmt.Errorf("listing nodes for nodeclaim, %w", err), "NodeClaim", klog.KObj(nc))
+		return fmt.Errorf("listing nodes for nodeclaim, %w", err)
 	}
 	for _, n := range nodes {
-		if !n.DeletionTimestamp.IsZero() {
-			continue
-		}
-		// Skip Nodes which haven't been registered since we still may not have synced labels. We'll get it on the next
-		// iteration.
-		if n.Labels[karpv1.NodeRegisteredLabelKey] != "true" {
-			continue
-		}
-		if n.Labels[karpv1.CapacityTypeLabelKey] != karpv1.CapacityTypeReserved {
+		// Skip Nodes which haven't been registered since we still may not have synced labels.
+		if !n.DeletionTimestamp.IsZero() || n.Labels[karpv1.NodeRegisteredLabelKey] != "true" || n.Labels[karpv1.CapacityTypeLabelKey] != karpv1.CapacityTypeReserved {
 			continue
 		}
 		stored := n.DeepCopy()
@@ -156,9 +478,552 @@ func (c *Controller) syncCapacityType(ctx context.Context, capacityType string, 
 			delete(n.Labels, label)
 		}
 		if err := c.kubeClient.Patch(ctx, n, client.MergeFrom(stored)); client.IgnoreNotFound(err) != nil {
-			return false, serrors.Wrap(fmt.Errorf("patching node, %w", err), "Node", klog.KObj(n))
+			return serrors.Wrap(fmt.Errorf("patching node, %w", err), "Node", klog.KObj(n))
 		}
 		updated = true
 	}
-	return updated, nil
+	if updated {
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc)).V(1).Info("relabeled node on-demand")
+	}
+	return nil
+}
+
+// adoptable reports whether id is a reservation the controller could have chosen, so the labels it writes are accurate.
+func adoptable(nodeClass *v1.EC2NodeClass, id string) bool {
+	return lo.ContainsBy(nodeClass.Status.CapacityReservations, func(cr v1.CapacityReservation) bool {
+		return cr.ID == id && cr.ReservationType == v1.CapacityReservationTypeDefault && !cr.Interruptible
+	})
+}
+
+func reservedLabels(reservationID string) map[string]string {
+	return map[string]string{
+		karpv1.CapacityTypeLabelKey:              karpv1.CapacityTypeReserved,
+		cloudprovider.ReservationIDLabel:         reservationID,
+		v1.LabelCapacityReservationType:          string(v1.CapacityReservationTypeDefault),
+		v1.LabelCapacityReservationInterruptible: strconv.FormatBool(false),
+	}
+}
+
+// eligible returns the NodeClaim as a migration candidate with the reservations it could be re-targeted at, ignoring
+// capacity and pods, or nil if it can't move.
+//
+//nolint:gocyclo
+func (c *Controller) eligible(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, reserved bool) (*candidate, error) {
+	if !reserved && nc.Labels[karpv1.CapacityTypeLabelKey] != karpv1.CapacityTypeOnDemand {
+		return nil, nil
+	}
+	if !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() ||
+		!nc.StatusConditions().Get(karpv1.ConditionTypeRegistered).IsTrue() ||
+		!nc.StatusConditions().Get(karpv1.ConditionTypeInitialized).IsTrue() {
+		return nil, nil
+	}
+	if b, ok := c.backoff[inst.ID]; ok && c.clk.Now().Before(b.next) {
+		return nil, nil
+	}
+	state := inst.CapacityReservationState
+	if inst.State != ec2types.InstanceStateNameRunning || inst.CapacityType != karpv1.CapacityTypeOnDemand ||
+		state.Lifecycle == ec2types.InstanceLifecycleTypeCapacityBlock || state.Lifecycle == ec2types.InstanceLifecycleTypeInterruptibleCapacityReservation ||
+		state.Lifecycle == ec2types.InstanceLifecycleTypeSpot || state.CoveringID != "" {
+		return nil, nil
+	}
+	var migrationCase string
+	switch {
+	case state.TargetID == "" && state.Preference == ec2types.CapacityReservationPreferenceNone:
+		migrationCase = caseOnDemand
+	case state.TargetID != "":
+		active, err := c.isActive(ctx, p, state.TargetID)
+		if err != nil || active {
+			return nil, err
+		}
+		migrationCase = caseOrphaned
+	case state.Preference == ec2types.CapacityReservationPreferenceOpen:
+		p.ineligible[reasonPreferenceOpen]++
+		return nil, nil
+	default:
+		return nil, nil
+	}
+	if reserved {
+		migrationCase = caseOrphaned
+	}
+	if _, ok := nc.Labels[karpv1.NodePoolLabelKey]; !ok {
+		p.ineligible[reasonStandalone]++
+		return nil, nil
+	}
+	nodeClass, err := c.nodeClass(ctx, p, nc)
+	if err != nil || nodeClass == nil || len(nodeClass.Status.CapacityReservations) == 0 {
+		return nil, err
+	}
+	reservations, err := c.compatibleReservations(ctx, p, nodeClass, inst, state.TargetID)
+	if err != nil {
+		return nil, err
+	}
+	if len(reservations) == 0 {
+		p.ineligible[reasonNoCompatibleCR]++
+		return nil, nil
+	}
+	return &candidate{nodeClaim: nc, instance: inst, caseLabel: migrationCase, reservations: reservations, reserved: reserved}, nil
+}
+
+// prepare returns the candidate's reservations that have a free slot and that its NodePool and pods allow, or none.
+// Capacity is checked first, so a full reservation doesn't list every node's pods every pass.
+func (c *Controller) prepare(ctx context.Context, p *pass, cand *candidate) ([]string, map[string]int, error) {
+	nc := cand.nodeClaim
+	// The ledger-adjusted count already excludes slots claimed earlier in this pass.
+	budgets := lo.SliceToMap(cand.reservations, func(id string) (string, int) { return id, c.crProvider.GetAvailableInstanceCount(id) })
+	reservations := lo.Filter(cand.reservations, func(id string, _ int) bool { return budgets[id] > 0 })
+	if len(reservations) == 0 {
+		p.ineligible[reasonNoCapacity]++
+		return nil, nil, nil
+	}
+	node, err := nodeclaimutils.NodeForNodeClaim(ctx, c.kubeClient, nc)
+	if err != nil {
+		return nil, nil, client.IgnoreNotFound(nodeclaimutils.IgnoreNodeNotFoundError(nodeclaimutils.IgnoreDuplicateNodeError(err)))
+	}
+	if !node.DeletionTimestamp.IsZero() || lo.ContainsBy(node.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&karpv1.DisruptedNoScheduleTaint) }) {
+		return nil, nil, nil
+	}
+	if nc.StatusConditions().Get(karpv1.ConditionTypeConsolidatable).IsTrue() {
+		pods, err := nodeutils.GetPods(ctx, c.kubeClient, node.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Consolidation is about to delete an empty node, so moving it only spends a call and a slot.
+		if !lo.ContainsBy(pods, podutils.IsReschedulable) {
+			p.ineligible[reasonEmpty]++
+			return nil, nil, nil
+		}
+	}
+	reservations, reason, err := c.filterCompatible(ctx, p, nc, []*corev1.Node{node}, reservations)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(reservations) == 0 && reason != "" {
+		p.ineligible[reason]++
+	}
+	return reservations, budgets, nil
+}
+
+// filterCompatible keeps the reservations whose labels neither the NodePool nor any pod on the nodes rejects, else returns why.
+func (c *Controller) filterCompatible(ctx context.Context, p *pass, nc *karpv1.NodeClaim, nodes []*corev1.Node, ids []string) ([]string, string, error) {
+	nodePool, err := c.nodePool(ctx, p, nc)
+	if err != nil || nodePool == nil {
+		return nil, "", err
+	}
+	nodePoolReqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nodePool.Spec.Template.Spec.Requirements...)
+	// Same check as core requirements drift, so relabeling can't drift the node.
+	ids = lo.Filter(ids, func(id string, _ int) bool {
+		return scheduling.NewLabelRequirements(lo.Assign(nc.Labels, reservedLabels(id))).Compatible(nodePoolReqs) == nil
+	})
+	if len(ids) == 0 {
+		return nil, reasonNodePoolIncompatible, nil
+	}
+	for _, node := range nodes {
+		pods, err := nodeutils.GetPods(ctx, c.kubeClient, node.Name)
+		if err != nil {
+			return nil, "", err
+		}
+		// The DaemonSet controller deletes pods whose required affinity stops matching, so they count too.
+		pods = lo.Filter(pods, func(pod *corev1.Pod, _ int) bool { return !podutils.IsOwnedByNode(pod) && !podutils.IsTerminal(pod) })
+		ids = lo.Filter(ids, func(id string, _ int) bool {
+			synthetic := &corev1.Node{ObjectMeta: node.ObjectMeta}
+			synthetic.Labels = lo.Assign(node.Labels, reservedLabels(id))
+			return lo.EveryBy(pods, func(pod *corev1.Pod) bool {
+				ok, err := nodeaffinity.GetRequiredNodeAffinity(pod).Match(synthetic)
+				return err == nil && ok
+			})
+		})
+		if len(ids) == 0 {
+			return nil, reasonPodIncompatible, nil
+		}
+	}
+	return ids, "", nil
+}
+
+// compatibleReservations returns the NodeClass's reservations the instance can be re-targeted at, ignoring capacity.
+//
+//nolint:gocyclo
+func (c *Controller) compatibleReservations(ctx context.Context, p *pass, nodeClass *v1.EC2NodeClass, inst *instance.Instance, source string) ([]string, error) {
+	raw, ok := p.raw[nodeClass.Name]
+	if !ok {
+		reservations, err := c.crProvider.List(ctx, nodeClass.Spec.CapacityReservationSelectorTerms...)
+		if err != nil {
+			return nil, fmt.Errorf("listing capacity reservations, %w", err)
+		}
+		raw = lo.KeyBy(reservations, func(r *ec2types.CapacityReservation) string { return lo.FromPtr(r.CapacityReservationId) })
+		p.raw[nodeClass.Name] = raw
+	}
+	// An unknown platform could pick a reservation EC2 won't match, and the move can't be undone.
+	if inst.CapacityReservationState.Platform == "" {
+		return nil, nil
+	}
+	return lo.FilterMap(nodeClass.Status.CapacityReservations, func(cr v1.CapacityReservation, _ int) (string, bool) {
+		if cr.ReservationType != v1.CapacityReservationTypeDefault || cr.Interruptible || cr.State != v1.CapacityReservationStateActive ||
+			cr.InstanceType != string(inst.Type) || cr.AvailabilityZone != inst.Zone || cr.ID == source {
+			return "", false
+		}
+		if cr.EndTime != nil && cr.EndTime.Time.Before(c.clk.Now().Add(minRemainingLifetime)) {
+			return "", false
+		}
+		p.endTimes[cr.ID] = nil
+		if cr.EndTime != nil {
+			p.endTimes[cr.ID] = lo.ToPtr(cr.EndTime.Time)
+		}
+		r, ok := raw[cr.ID]
+		// EC2 doesn't validate placement group or Outpost on Modify, so such a target might never cover the instance.
+		if !ok || r.State != ec2types.CapacityReservationStateActive || r.PlacementGroupArn != nil || r.OutpostArn != nil ||
+			string(r.InstancePlatform) != inst.CapacityReservationState.Platform ||
+			string(lo.Ternary(r.Tenancy == "", ec2types.CapacityReservationTenancyDefault, r.Tenancy)) != inst.Tenancy {
+			return "", false
+		}
+		return cr.ID, true
+	}), nil
+}
+
+// migrate re-targets candidates at a reservation with a free slot, then checks coverage and relabels in the same pass.
+// A candidate still labeled reserved is demoted unless it ends the pass covered in its new reservation.
+//
+//nolint:gocyclo
+func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candidate) []error {
+	var errs []error
+	var issued []*candidate
+	calls, stopped := 0, false
+	for _, cand := range candidates {
+		nc, inst := cand.nodeClaim, cand.instance
+		reservations, budgets, err := c.prepare(ctx, p, cand)
+		if err != nil || len(reservations) == 0 {
+			errs = append(errs, err)
+			continue
+		}
+		p.usable.Insert(inst.ID)
+		if _, ok := c.usableSince[inst.ID]; !ok {
+			c.usableSince[inst.ID] = c.clk.Now()
+		}
+		if stopped || calls >= maxModifyCallsPerPass {
+			continue
+		}
+		sort.SliceStable(reservations, func(i, j int) bool {
+			// Prefer the reservation that lasts longest, so the node isn't orphaned again soon.
+			if ei, ej := p.endTimes[reservations[i]], p.endTimes[reservations[j]]; !lo.FromPtr(ei).Equal(lo.FromPtr(ej)) {
+				return ei == nil || (ej != nil && ei.After(*ej))
+			}
+			if budgets[reservations[i]] != budgets[reservations[j]] {
+				return budgets[reservations[i]] > budgets[reservations[j]]
+			}
+			return reservations[i] < reservations[j]
+		})
+		target := reservations[0]
+		// Record intent first so a crash after the call still leaves durable state for the ledger.
+		if err := c.setTarget(ctx, nc, target); err != nil {
+			errs = append(errs, client.IgnoreNotFound(err))
+			continue
+		}
+		nodes, err := c.taint(ctx, nc)
+		if err != nil {
+			c.backOff(inst.ID)
+			errs = append(errs, err, c.untaint(ctx, p, nodes), c.clearTarget(ctx, nc))
+			continue
+		}
+		// Pods that landed between the eligibility check and the taint still block the move.
+		if ids, _, err := c.filterCompatible(ctx, p, nc, nodes, []string{target}); err != nil || len(ids) == 0 {
+			errs = append(errs, err, c.untaint(ctx, p, nodes), c.clearTarget(ctx, nc))
+			continue
+		}
+		calls++
+		err = c.instanceProvider.ModifyCapacityReservationTarget(ctx, inst.ID, target)
+		// The taint only guards the check-then-Modify window; a pending or queued move never keeps it.
+		errs = append(errs, c.untaint(ctx, p, nodes))
+		logger := log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc), "capacity-reservation-id", target)
+		if err == nil || ambiguous(err) {
+			p.hold(target, inst.ID)
+			c.crProvider.SetPendingMigrations(p.pending)
+			c.moves[inst.ID] = move{caseLabel: cand.caseLabel, usableSince: c.usableSince[inst.ID]}
+			issued = append(issued, cand)
+		}
+		if err == nil {
+			delete(c.backoff, inst.ID)
+			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultSuccess, caseLabel.Name: cand.caseLabel})
+			c.recorder.Publish(startedEvent(nc, target))
+			logger.Info("re-targeted instance at capacity reservation")
+			continue
+		}
+		if ambiguous(err) {
+			// EC2 may have applied it: keep the annotation and hold, and let a later DescribeInstances decide.
+			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultError, caseLabel.Name: cand.caseLabel})
+			c.backOff(inst.ID)
+			c.recorder.Publish(failedEvent(nc, target, err))
+			logger.Error(err, "failed re-targeting instance at capacity reservation, outcome unknown")
+			stopped = true
+			continue
+		}
+		errs = append(errs, c.clearTarget(ctx, nc))
+		switch {
+		case cloudprovider.IsNodeClaimNotFoundError(err):
+		case awserrors.IsUnauthorizedOperationError(err):
+			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultUnauthorized, caseLabel.Name: cand.caseLabel})
+			c.unauthorizedUntil = c.clk.Now().Add(unauthorizedBackoff)
+			if nodeClass, _ := c.nodeClass(ctx, p, nc); nodeClass != nil {
+				c.recorder.Publish(unauthorizedEvent(nodeClass, unauthorizedBackoff))
+			}
+			c.recorder.Publish(unauthorizedEvent(nc, unauthorizedBackoff))
+			logger.Error(err, "missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing capacity reservation migration", "duration", unauthorizedBackoff)
+			stopped = true
+		case awserrors.IsRateLimitedError(err):
+			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultThrottled, caseLabel.Name: cand.caseLabel})
+			stopped = true
+		default:
+			_, isAPIErr := lo.ErrorsAs[smithy.APIError](err)
+			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: lo.Ternary(isAPIErr, resultClientError, resultError), caseLabel.Name: cand.caseLabel})
+			c.backOff(inst.ID)
+			c.recorder.Publish(failedEvent(nc, target, err))
+			logger.Error(err, "failed re-targeting instance at capacity reservation")
+		}
+	}
+	relabeled := sets.New[string]()
+	if len(issued) != 0 {
+		errs = append(errs, c.checkCoverage(ctx, p, issued, relabeled)...)
+	}
+	for _, cand := range candidates {
+		if cand.reserved && !relabeled.Has(cand.instance.ID) {
+			errs = append(errs, c.demote(ctx, cand.nodeClaim))
+		}
+	}
+	for id := range c.usableSince {
+		if _, ok := c.moves[id]; !ok && !p.usable.Has(id) {
+			delete(c.usableSince, id)
+		}
+	}
+	return errs
+}
+
+// checkCoverage re-reads the instances moved in this pass shortly after the calls, and relabels the covered ones.
+func (c *Controller) checkCoverage(ctx context.Context, p *pass, issued []*candidate, relabeled sets.Set[string]) []error {
+	c.clk.Sleep(CoveragePollDelay)
+	instances := make([]*instance.Instance, len(issued))
+	getErrs := make([]error, len(issued))
+	workqueue.ParallelizeUntil(ctx, len(issued), len(issued), func(i int) {
+		instances[i], getErrs[i] = c.instanceProvider.Get(ctx, issued[i].instance.ID, instance.SkipCache)
+	})
+	var errs []error
+	for i, cand := range issued {
+		target := cand.nodeClaim.Annotations[v1.AnnotationCapacityReservationMigrationTarget]
+		inst := instances[i]
+		if getErrs[i] != nil || inst.CapacityType != karpv1.CapacityTypeReserved || inst.CapacityReservationState.CoveringID != target ||
+			inst.CapacityReservationState.TargetID != target {
+			errs = append(errs, cloudprovider.IgnoreNodeClaimNotFoundError(getErrs[i]))
+			p.requeue = true
+			continue
+		}
+		ok, err := c.complete(ctx, p, cand.nodeClaim, inst, target, true)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if ok {
+			relabeled.Insert(inst.ID)
+			p.pending[target].Delete(inst.ID)
+		}
+	}
+	c.crProvider.SetPendingMigrations(p.pending)
+	return errs
+}
+
+// ambiguous reports whether a failed Modify may still have been applied by EC2.
+func ambiguous(err error) bool {
+	if stderrors.Is(err, instance.ErrModifyNotAttempted) || cloudprovider.IsNodeClaimNotFoundError(err) ||
+		awserrors.IsUnauthorizedOperationError(err) || awserrors.IsRateLimitedError(err) {
+		return false
+	}
+	apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
+	if !ok {
+		return true
+	}
+	if resp, ok := lo.ErrorsAs[interface {
+		error
+		HTTPStatusCode() int
+	}](err); ok && resp.HTTPStatusCode() >= 500 {
+		return true
+	}
+	return serverErrorCodes.Has(apiErr.ErrorCode())
+}
+
+func (p *pass) hold(target, instanceID string) {
+	if target == "" {
+		return
+	}
+	if p.pending[target] == nil {
+		p.pending[target] = sets.New[string]()
+	}
+	p.pending[target].Insert(instanceID)
+}
+
+func (c *Controller) backOff(instanceID string) {
+	delay := initialBackoff
+	if b, ok := c.backoff[instanceID]; ok {
+		delay = min(b.delay*2, maxBackoff)
+	}
+	c.backoff[instanceID] = backoffEntry{next: c.clk.Now().Add(delay), delay: delay}
+}
+
+func (c *Controller) prune(instances map[string]*instance.Instance) {
+	for id := range c.backoff {
+		if _, ok := instances[id]; !ok {
+			delete(c.backoff, id)
+		}
+	}
+	for id := range c.moves {
+		if _, ok := instances[id]; !ok {
+			delete(c.moves, id)
+		}
+	}
+	for id := range c.usableSince {
+		if _, ok := instances[id]; !ok {
+			delete(c.usableSince, id)
+		}
+	}
+}
+
+func (c *Controller) setTarget(ctx context.Context, nc *karpv1.NodeClaim, target string) error {
+	stored := nc.DeepCopy()
+	nc.Annotations = lo.Assign(nc.Annotations, map[string]string{
+		v1.AnnotationCapacityReservationMigrationTarget:      target,
+		v1.AnnotationCapacityReservationMigrationRequestedAt: c.clk.Now().UTC().Format(time.RFC3339),
+	})
+	if err := c.kubeClient.Patch(ctx, nc, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("annotating nodeclaim, %w", err)
+	}
+	return nil
+}
+
+func (c *Controller) clearTarget(ctx context.Context, nc *karpv1.NodeClaim) error {
+	if _, ok := nc.Annotations[v1.AnnotationCapacityReservationMigrationTarget]; !ok {
+		if _, ok := nc.Annotations[v1.AnnotationCapacityReservationMigrationRequestedAt]; !ok {
+			return nil
+		}
+	}
+	stored := nc.DeepCopy()
+	delete(nc.Annotations, v1.AnnotationCapacityReservationMigrationTarget)
+	delete(nc.Annotations, v1.AnnotationCapacityReservationMigrationRequestedAt)
+	if err := c.kubeClient.Patch(ctx, nc, client.MergeFrom(stored)); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("removing nodeclaim annotations, %w", err)
+	}
+	return nil
+}
+
+// taint adds MigrationTaint to the NodeClaim's Nodes and returns them, as patched, for the matching untaint.
+func (c *Controller) taint(ctx context.Context, nc *karpv1.NodeClaim) ([]*corev1.Node, error) {
+	nodes, err := nodeclaimutils.AllNodesForNodeClaim(ctx, c.kubeClient, nc)
+	if err != nil {
+		return nil, err
+	}
+	for _, node := range nodes {
+		if lo.ContainsBy(node.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&MigrationTaint) }) {
+			continue
+		}
+		stored := node.DeepCopy()
+		node.Spec.Taints = append(node.Spec.Taints, MigrationTaint)
+		if err := c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
+			return nodes, serrors.Wrap(fmt.Errorf("tainting node, %w", err), "Node", klog.KObj(node))
+		}
+	}
+	return nodes, nil
+}
+
+// untaint removes MigrationTaint from nodes. A failure is retried soon and by the next pass's stale taint cleanup.
+func (c *Controller) untaint(ctx context.Context, p *pass, nodes []*corev1.Node) error {
+	var errs []error
+	for _, node := range nodes {
+		if err := c.removeTaint(ctx, node); err != nil {
+			p.requeue = true
+			errs = append(errs, err)
+		}
+	}
+	return multierr.Combine(errs...)
+}
+
+func (c *Controller) removeTaint(ctx context.Context, node *corev1.Node) error {
+	if !lo.ContainsBy(node.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&MigrationTaint) }) {
+		return nil
+	}
+	stored := node.DeepCopy()
+	node.Spec.Taints = lo.Reject(node.Spec.Taints, func(t corev1.Taint, _ int) bool { return t.MatchTaint(&MigrationTaint) })
+	if err := c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
+		return serrors.Wrap(fmt.Errorf("removing migration taint, %w", err), "Node", klog.KObj(node))
+	}
+	return nil
+}
+
+func (c *Controller) removeStaleTaints(ctx context.Context) []error {
+	nodes := &corev1.NodeList{}
+	if err := c.kubeClient.List(ctx, nodes); err != nil {
+		return []error{fmt.Errorf("listing nodes, %w", err)}
+	}
+	var errs []error
+	for i := range nodes.Items {
+		errs = append(errs, c.removeTaint(ctx, &nodes.Items[i]))
+	}
+	return errs
+}
+
+// isActive reports whether a reservation is still active; List returns active, unexpired reservations only.
+func (c *Controller) isActive(ctx context.Context, p *pass, id string) (bool, error) {
+	if active, ok := p.active[id]; ok {
+		return active, nil
+	}
+	reservations, err := c.crProvider.List(ctx, v1.CapacityReservationSelectorTerm{ID: id})
+	if err != nil {
+		return false, fmt.Errorf("getting capacity reservation, %w", err)
+	}
+	p.active[id] = lo.ContainsBy(reservations, func(r *ec2types.CapacityReservation) bool { return lo.FromPtr(r.CapacityReservationId) == id })
+	return p.active[id], nil
+}
+
+func (c *Controller) nodeClass(ctx context.Context, p *pass, nc *karpv1.NodeClaim) (*v1.EC2NodeClass, error) {
+	name := nc.Spec.NodeClassRef.Name
+	if nodeClass, ok := p.nodeClasses[name]; ok {
+		return nodeClass, nil
+	}
+	nodeClass := &v1.EC2NodeClass{}
+	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: name}, nodeClass); err != nil {
+		if errors.IsNotFound(err) {
+			p.nodeClasses[name] = nil
+			return nil, nil
+		}
+		return nil, fmt.Errorf("getting ec2nodeclass, %w", err)
+	}
+	p.nodeClasses[name] = nodeClass
+	return nodeClass, nil
+}
+
+func (c *Controller) nodePool(ctx context.Context, p *pass, nc *karpv1.NodeClaim) (*karpv1.NodePool, error) {
+	name, ok := nc.Labels[karpv1.NodePoolLabelKey]
+	if !ok {
+		return nil, nil
+	}
+	if nodePool, ok := p.nodePools[name]; ok {
+		return nodePool, nil
+	}
+	nodePool := &karpv1.NodePool{}
+	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: name}, nodePool); err != nil {
+		if errors.IsNotFound(err) {
+			p.nodePools[name] = nil
+			return nil, nil
+		}
+		return nil, fmt.Errorf("getting nodepool, %w", err)
+	}
+	p.nodePools[name] = nodePool
+	return nodePool, nil
+}
+
+func (c *Controller) publishGauges(p *pass) {
+	MigrationPending.Reset()
+	for id, instances := range p.pending {
+		if instances.Len() != 0 {
+			MigrationPending.Set(float64(instances.Len()), map[string]string{reservationIDLabel.Name: id})
+		}
+	}
+	MigrationIneligible.Reset()
+	for _, reason := range []string{reasonPreferenceOpen, reasonPodIncompatible, reasonNodePoolIncompatible, reasonNoCapacity, reasonNoCompatibleCR, reasonStandalone, reasonEmpty} {
+		MigrationIneligible.Set(float64(p.ineligible[reason]), map[string]string{reasonLabel.Name: reason})
+	}
+	MigrationStalled.Set(float64(p.stalled), map[string]string{})
 }
