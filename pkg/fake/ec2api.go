@@ -77,6 +77,8 @@ type EC2Behavior struct {
 	ModifyInstanceCapacityReservationAttributesBehavior MockedFunction[ec2.ModifyInstanceCapacityReservationAttributesInput, ec2.ModifyInstanceCapacityReservationAttributesOutput]
 	// ModifyInstanceCapacityReservationCoverage makes the fake Modify also set CapacityReservationId (no coverage lag).
 	ModifyInstanceCapacityReservationCoverage stdatomic.Bool
+	// ModifyInstanceCapacityReservationCoverageFunc, if set, decides per call whether the fake Modify covers the instance.
+	ModifyInstanceCapacityReservationCoverageFunc stdatomic.Pointer[func(instanceID, reservationID string) bool]
 
 	Subnets                               sync.Map
 	LaunchTemplates                       sync.Map
@@ -112,6 +114,7 @@ func (e *EC2API) Reset() {
 	e.RebootInstancesBehavior.Reset()
 	e.ModifyInstanceCapacityReservationAttributesBehavior.Reset()
 	e.ModifyInstanceCapacityReservationCoverage.Store(false)
+	e.ModifyInstanceCapacityReservationCoverageFunc.Store(nil)
 	e.DescribeInstancesBehavior.Reset()
 	e.CreateLaunchTemplateBehavior.Reset()
 	e.CalledWithDescribeImagesInput.Reset()
@@ -298,7 +301,8 @@ func (e *EC2API) ModifyInstanceCapacityReservationAttributes(_ context.Context, 
 		resp := &ec2types.CapacityReservationSpecificationResponse{}
 		if spec != nil && spec.CapacityReservationTarget != nil && spec.CapacityReservationTarget.CapacityReservationId != nil {
 			resp.CapacityReservationTarget = &ec2types.CapacityReservationTargetResponse{CapacityReservationId: spec.CapacityReservationTarget.CapacityReservationId}
-			if e.ModifyInstanceCapacityReservationCoverage.Load() {
+			coverFunc := e.ModifyInstanceCapacityReservationCoverageFunc.Load()
+			if e.ModifyInstanceCapacityReservationCoverage.Load() || (coverFunc != nil && (*coverFunc)(lo.FromPtr(input.InstanceId), lo.FromPtr(spec.CapacityReservationTarget.CapacityReservationId))) {
 				instance.CapacityReservationId = spec.CapacityReservationTarget.CapacityReservationId
 			}
 		}
