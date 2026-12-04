@@ -714,6 +714,9 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		target := reservations[0]
 		// Record intent first so a crash after the call still leaves durable state for the ledger.
 		if err := c.setTarget(ctx, nc, target); err != nil {
+			if !errors.IsConflict(err) {
+				c.backOff(inst.ID)
+			}
 			errs = append(errs, client.IgnoreNotFound(err))
 			continue
 		}
@@ -922,6 +925,7 @@ func (c *Controller) taint(ctx context.Context, nc *karpv1.NodeClaim) ([]*corev1
 		stored := node.DeepCopy()
 		node.Spec.Taints = append(node.Spec.Taints, MigrationTaint)
 		if err := c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
+			*node = *stored
 			return nodes, serrors.Wrap(fmt.Errorf("tainting node, %w", err), "Node", klog.KObj(node))
 		}
 	}
