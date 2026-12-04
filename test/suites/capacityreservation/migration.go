@@ -115,6 +115,8 @@ func RegisterTests() bool {
 			Expect(Env.Client.Get(Env.Context, client.ObjectKeyFromObject(node), n)).To(Succeed())
 			Expect(n.UID).To(Equal(node.UID))
 			Expect(n.Status.NodeInfo.BootID).To(Equal(node.Status.NodeInfo.BootID))
+			// The migration taint only lives around the Modify call.
+			Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.Key == v1.TaintKeyCapacityReservationMigration })).To(BeFalse())
 			p := &corev1.Pod{}
 			Expect(Env.Client.Get(Env.Context, client.ObjectKeyFromObject(pod), p)).To(Succeed())
 			Expect(p.UID).To(Equal(pod.UID))
