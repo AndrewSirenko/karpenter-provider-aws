@@ -1,0 +1,21 @@
+# Demo-only copies of three alerts with thresholds shortened so they fire within minutes.
+# Delete this rule groups namespace after the demo.
+groups:
+  - name: karpenter.demo
+    rules:
+      - alert: KarpenterDemoPodsUnschedulable
+        expr: max(karpenter_scheduler_unschedulable_pods_count{controller="provisioner"}) > 0
+        for: 1m
+        labels: { severity: demo }
+        annotations:
+          summary: Karpenter found pods no NodePool can satisfy.
+      - alert: KarpenterDemoEvictionsBlockedByPDB
+        expr: sum(increase(karpenter_pods_eviction_requests_total{code="429"}[5m])) > 0
+        labels: { severity: demo }
+        annotations:
+          summary: PodDisruptionBudgets are blocking Karpenter from draining a node.
+      - alert: KarpenterDemoTerminationGracePeriodNearlyElapsed
+        expr: max by (name, karpenter_sh_nodepool) (operator_nodeclaim_termination_current_time_seconds) > 60
+        labels: { severity: demo }
+        annotations:
+          summary: NodeClaim {{ $labels.name }} is close to its 2 minute terminationGracePeriod.

@@ -1,0 +1,5 @@
+export AMP_WORKSPACE_ID="$(aws amp create-workspace --alias "${CLUSTER_NAME}" --query workspaceId --output text)"
+aws amp wait workspace-active --workspace-id "${AMP_WORKSPACE_ID}"
+export AMP_WORKSPACE_ARN="$(aws amp describe-workspace --workspace-id "${AMP_WORKSPACE_ID}" --query workspace.arn --output text)"
+export AMP_ENDPOINT="$(aws amp describe-workspace --workspace-id "${AMP_WORKSPACE_ID}" --query workspace.prometheusEndpoint --output text)"
+echo "${AMP_WORKSPACE_ID} ${AMP_ENDPOINT}"
