@@ -256,10 +256,12 @@ func CapacityReservationFromEC2(clk clock.Clock, cr *ec2types.CapacityReservatio
 	if cr.EndDate != nil {
 		endTime = lo.ToPtr(metav1.NewTime(*cr.EndDate))
 	}
-	var state CapacityReservationState
-	if reservationType != CapacityReservationTypeCapacityBlock || endTime == nil || clk.Now().Before(endTime.Add(-capacityReservationExpirationPeriod)) {
-		state = CapacityReservationStateActive
-	} else {
+	state := CapacityReservationStateActive
+	switch {
+	case endTime == nil:
+	case reservationType == CapacityReservationTypeCapacityBlock && !clk.Now().Before(endTime.Add(-capacityReservationExpirationPeriod)):
+		state = CapacityReservationStateExpiring
+	case reservationType != CapacityReservationTypeCapacityBlock && !clk.Now().Before(endTime.Time):
 		state = CapacityReservationStateExpiring
 	}
 	return CapacityReservation{
