@@ -16,6 +16,8 @@ package ec2
 
 import (
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/lo"
@@ -30,10 +32,45 @@ var CallsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help:      "EC2 calls answered by the KWOK fake, by action and whether the call was a dry run.",
 }, []string{"action", "dry_run"})
 
+// MaxCallsPerSecond is the most non-dry-run calls of an action seen in any one-second window since the process
+// started, so a benchmark can check a client-side rate limit without call timestamps.
+var MaxCallsPerSecond = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Namespace: "kwok",
+	Subsystem: "ec2",
+	Name:      "max_calls_per_second",
+	Help:      "The most non-dry-run calls of an action answered by the KWOK fake in any one-second window.",
+}, []string{"action"})
+
 func init() {
-	crmetrics.Registry.MustRegister(CallsTotal)
+	crmetrics.Registry.MustRegister(CallsTotal, MaxCallsPerSecond)
+}
+
+// callWindows tracks the recent calls per action for MaxCallsPerSecond.
+type callWindows struct {
+	mu      sync.Mutex
+	windows map[string][]time.Time
+	maxima  map[string]int
 }
 
 func (c *Client) count(action string, dryRun *bool) {
 	CallsTotal.WithLabelValues(action, strconv.FormatBool(lo.FromPtr(dryRun))).Inc()
+	if lo.FromPtr(dryRun) {
+		return
+	}
+	now := time.Now()
+	if c.clock != nil {
+		now = c.clock.Now()
+	}
+	w := &c.callWindows
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.windows == nil {
+		w.windows, w.maxima = map[string][]time.Time{}, map[string]int{}
+	}
+	cutoff := now.Add(-time.Second)
+	w.windows[action] = append(lo.Filter(w.windows[action], func(t time.Time, _ int) bool { return t.After(cutoff) }), now)
+	if n := len(w.windows[action]); n > w.maxima[action] {
+		w.maxima[action] = n
+		MaxCallsPerSecond.WithLabelValues(action).Set(float64(n))
+	}
 }

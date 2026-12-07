@@ -229,12 +229,35 @@ var _ = Describe("Capacity reservations", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(active.CapacityReservations).To(BeEmpty())
 	})
+	gauge := func(action string) float64 {
+		GinkgoHelper()
+		m := &dto.Metric{}
+		Expect(MaxCallsPerSecond.WithLabelValues(action).Write(m)).To(Succeed())
+		return m.GetGauge().GetValue()
+	}
 	calls := func(action, dryRun string) float64 {
 		GinkgoHelper()
 		m := &dto.Metric{}
 		Expect(CallsTotal.WithLabelValues(action, dryRun).Write(m)).To(Succeed())
 		return m.GetCounter().GetValue()
 	}
+	It("should report the most calls of an action in any one-second window, ignoring dry runs", func() {
+		fake := clock.NewFakeClock(time.Now())
+		client.clock = fake
+		out, err := launch("lt-od", 5)
+		Expect(err).ToNot(HaveOccurred())
+		ids := lo.FlatMap(out.Instances, func(i ec2types.CreateFleetInstance, _ int) []string { return i.InstanceIds })
+		MaxCallsPerSecond.Reset()
+		for i, id := range ids[:3] {
+			_ = modify(id, lo.Ternary(i == 0, "cr-2", "cr-1"))
+			fake.Step(300 * time.Millisecond)
+		}
+		fake.Step(2 * time.Second)
+		for range 10 {
+			_, _ = client.ModifyInstanceCapacityReservationAttributes(ctx, &ec2.ModifyInstanceCapacityReservationAttributesInput{InstanceId: lo.ToPtr(ids[3]), DryRun: lo.ToPtr(true)})
+		}
+		Expect(gauge("ModifyInstanceCapacityReservationAttributes")).To(Equal(3.0))
+	})
 	It("should count every faked call by action and dry run", func() {
 		describe := calls("DescribeCapacityReservations", "false")
 		real := calls("ModifyInstanceCapacityReservationAttributes", "false")

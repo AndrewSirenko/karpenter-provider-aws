@@ -76,6 +76,8 @@ type Client struct {
 	// reservationMu guards capacityReservations and every change to which reservation covers an instance.
 	reservationMu        sync.Mutex
 	capacityReservations map[string]CapacityReservation
+
+	callWindows callWindows
 }
 
 func NewClient(region, namespace string, ec2Client *ec2.Client, rateLimiterProvider RateLimiterProvider, strategy strategy.Strategy, kubeClient client.Client, clk clock.Clock) *Client {
