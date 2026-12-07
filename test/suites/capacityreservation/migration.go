@@ -540,10 +540,12 @@ func RegisterTests() bool {
 				})
 				g.Expect(warned).To(ContainElements("EC2NodeClass/"+NodeClass.Name, "NodeClaim/"+nodeClaim.Name))
 			}).WithTimeout(migrationTimeout).WithPolling(10 * time.Second).Should(Succeed())
+			warned := time.Now()
 			consistentlyNotMoved(node, 3*time.Minute)
 
 			// Migration resumes once the permission is back and the 10-minute pause ends.
 			restore()
+			time.Sleep(time.Until(warned.Add(10 * time.Minute)))
 			eventuallyReservedIn(node, cr.ID)
 		})
 	})
