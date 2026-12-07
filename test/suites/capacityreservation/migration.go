@@ -15,13 +15,17 @@ limitations under the License.
 package capacityreservation
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -175,6 +179,7 @@ func RegisterTests() bool {
 			Consistently(func(g Gomega) {
 				n := stopIfReplaced(node, nil)
 				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
+				g.Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.Key == v1.TaintKeyCapacityReservationMigration })).To(BeFalse())
 				instance := Env.GetInstance(node.Name)
 				g.Expect(instance.CapacityReservationId).To(BeNil())
 				g.Expect(instance.CapacityReservationSpecification.CapacityReservationTarget).To(BeNil())
@@ -453,6 +458,90 @@ func RegisterTests() bool {
 			Expect(lo.Filter(events.Items, func(e corev1.Event, _ int) bool {
 				return strings.HasPrefix(e.Reason, "CapacityReservationMigration") && e.CreationTimestamp.After(start)
 			})).To(BeEmpty())
+		})
+		// Changes the controller's IAM policy, so run it on its own and last.
+		It("should tell the customer and move nothing when the controller can't modify instances", Label("missing-iam"), func() {
+			const action = "ec2:ModifyInstanceCapacityReservationAttributes"
+			const message = "Missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing in-place capacity reservation migration for 10m0s"
+			policyARN := os.Getenv("CONTROLLER_POLICY_ARN")
+			if policyARN == "" {
+				id, err := Env.STSAPI.GetCallerIdentity(Env.Context, &sts.GetCallerIdentityInput{})
+				Expect(err).ToNot(HaveOccurred())
+				policyARN = fmt.Sprintf("arn:aws:iam::%s:policy/KarpenterControllerNodeLifecyclePolicy-%s", lo.FromPtr(id.Account), Env.ClusterName)
+			}
+			policy, err := Env.IAMAPI.GetPolicy(Env.Context, &iam.GetPolicyInput{PolicyArn: lo.ToPtr(policyARN)})
+			if err != nil {
+				Skip(fmt.Sprintf("controller policy %s not found: %s", policyARN, err))
+			}
+			original := lo.FromPtr(policy.Policy.DefaultVersionId)
+			version, err := Env.IAMAPI.GetPolicyVersion(Env.Context, &iam.GetPolicyVersionInput{PolicyArn: lo.ToPtr(policyARN), VersionId: lo.ToPtr(original)})
+			Expect(err).ToNot(HaveOccurred())
+			raw, err := url.QueryUnescape(lo.FromPtr(version.PolicyVersion.Document))
+			Expect(err).ToNot(HaveOccurred())
+			doc := map[string]any{}
+			Expect(json.Unmarshal([]byte(raw), &doc)).To(Succeed())
+			statements, _ := doc["Statement"].([]any)
+			doc["Statement"] = lo.FilterMap(statements, func(st any, _ int) (any, bool) {
+				m := st.(map[string]any)
+				switch actions := m["Action"].(type) {
+				case string:
+					return m, actions != action
+				case []any:
+					m["Action"] = lo.Reject(actions, func(a any, _ int) bool { return a == action })
+					return m, len(m["Action"].([]any)) > 0
+				}
+				return m, true
+			})
+			Expect(json.Marshal(doc)).ToNot(ContainSubstring(action))
+			withoutModify := string(lo.Must(json.Marshal(doc)))
+			created, err := Env.IAMAPI.CreatePolicyVersion(Env.Context, &iam.CreatePolicyVersionInput{
+				PolicyArn: lo.ToPtr(policyARN), PolicyDocument: lo.ToPtr(withoutModify), SetAsDefault: true,
+			})
+			Expect(err).ToNot(HaveOccurred())
+			removed := time.Now()
+			testVersion := lo.FromPtr(created.PolicyVersion.VersionId)
+			By(fmt.Sprintf("removed %s from %s with version %s, default was %s", action, policyARN, testVersion, original))
+			restored := false
+			restore := func() {
+				GinkgoHelper()
+				_, err := Env.IAMAPI.SetDefaultPolicyVersion(Env.Context, &iam.SetDefaultPolicyVersionInput{PolicyArn: lo.ToPtr(policyARN), VersionId: lo.ToPtr(original)})
+				Expect(err).ToNot(HaveOccurred())
+				_, err = Env.IAMAPI.DeletePolicyVersion(Env.Context, &iam.DeletePolicyVersionInput{PolicyArn: lo.ToPtr(policyARN), VersionId: lo.ToPtr(testVersion)})
+				Expect(err).ToNot(HaveOccurred())
+				p, err := Env.IAMAPI.GetPolicy(Env.Context, &iam.GetPolicyInput{PolicyArn: lo.ToPtr(policyARN)})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(lo.FromPtr(p.Policy.DefaultVersionId)).To(Equal(original))
+				_, err = Env.IAMAPI.GetPolicyVersion(Env.Context, &iam.GetPolicyVersionInput{PolicyArn: lo.ToPtr(policyARN), VersionId: lo.ToPtr(testVersion)})
+				Expect(err).To(HaveOccurred())
+				By(fmt.Sprintf("restored %s to version %s and deleted %s", policyARN, original, testVersion))
+				restored = true
+			}
+			DeferCleanup(func() {
+				if !restored {
+					restore()
+				}
+			})
+
+			cr := createReservation()
+			node, _ := launchOnDemand(cr)
+			nodeClaim := nodeClaimFor(node)
+			// IAM took about 150 s to deny the action in earlier runs.
+			time.Sleep(time.Until(removed.Add(150 * time.Second)))
+			selectReservation(cr.ID)
+			Eventually(func(g Gomega) {
+				events := &corev1.EventList{}
+				g.Expect(Env.Client.List(Env.Context, events)).To(Succeed())
+				warned := lo.FilterMap(events.Items, func(e corev1.Event, _ int) (string, bool) {
+					return e.InvolvedObject.Kind + "/" + e.InvolvedObject.Name, e.Type == corev1.EventTypeWarning &&
+						e.Reason == "CapacityReservationMigrationUnauthorized" && e.Message == message
+				})
+				g.Expect(warned).To(ContainElements("EC2NodeClass/"+NodeClass.Name, "NodeClaim/"+nodeClaim.Name))
+			}).WithTimeout(migrationTimeout).WithPolling(10 * time.Second).Should(Succeed())
+			consistentlyNotMoved(node, 3*time.Minute)
+
+			// Migration resumes once the permission is back and the 10-minute pause ends.
+			restore()
+			eventuallyReservedIn(node, cr.ID)
 		})
 	})
 }
