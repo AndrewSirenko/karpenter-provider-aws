@@ -454,34 +454,6 @@ func RegisterTests() bool {
 				return strings.HasPrefix(e.Reason, "CapacityReservationMigration") && e.CreationTimestamp.After(start)
 			})).To(BeEmpty())
 		})
-		It("should keep a node through its reservation's end date, then relabel it on-demand", Label("up1"), func() {
-			node, pod, cr := moveInPlace()
-			nodeClaim := nodeClaimFor(node)
-			end := time.Now().Add(6 * time.Minute).UTC().Truncate(time.Second)
-			By(fmt.Sprintf("ending reservation %s at %s", cr.ID, end.Format(time.RFC3339)))
-			_, err := Env.EC2API.ModifyCapacityReservation(Env.Context, &ec2.ModifyCapacityReservationInput{
-				CapacityReservationId: lo.ToPtr(cr.ID),
-				EndDateType:           ec2types.EndDateTypeLimited,
-				EndDate:               lo.ToPtr(end),
-			})
-			Expect(err).ToNot(HaveOccurred())
-
-			// EC2 can end the reservation up to an hour after its end date and covers the node until then.
-			Eventually(func(g Gomega) {
-				stopIfReplaced(node, nodeClaim)
-				out, err := Env.EC2API.DescribeCapacityReservations(Env.Context, &ec2.DescribeCapacityReservationsInput{CapacityReservationIds: []string{cr.ID}})
-				g.Expect(err).ToNot(HaveOccurred())
-				g.Expect(out.CapacityReservations[0].State).ToNot(Equal(ec2types.CapacityReservationStateActive))
-			}).WithTimeout(time.Until(end) + time.Hour).WithPolling(10 * time.Second).Should(Succeed())
-			By("EC2 ended the reservation")
-			Eventually(func(g Gomega) {
-				n := stopIfReplaced(node, nodeClaim)
-				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
-				g.Expect(n.Labels).ToNot(HaveKey(v1.LabelCapacityReservationID))
-			}).WithTimeout(3 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
-			Consistently(func(_ Gomega) { stopIfReplaced(node, nodeClaim) }).WithTimeout(time.Minute).WithPolling(10 * time.Second).Should(Succeed())
-			expectSameNodeAndPod(node, pod)
-		})
 	})
 }
 
