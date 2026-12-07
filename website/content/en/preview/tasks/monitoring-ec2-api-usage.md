@@ -115,6 +115,10 @@ on an interval. These intervals are configurable (see the
 * `SECURITY_GROUP_REFRESH_INTERVAL` — how often security group data is refreshed (bounds
   `DescribeSecurityGroups`). Defaults to `1m`.
 * `AMI_REFRESH_INTERVAL` — how often AMI data is refreshed (bounds `DescribeImages`). Defaults to `1m`.
+* `CAPACITY_RESERVATION_REFRESH_INTERVAL`: how often capacity reservation data is refreshed (bounds
+  `DescribeCapacityReservations`). Defaults to `1m`.
+* `CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_MINUTE`: the most `ModifyInstanceCapacityReservationAttributes`
+  calls per minute when moving running nodes into capacity reservations. Defaults to `10`; `0` pauses migration.
 
 Increasing an interval reduces that call's steady-state rate proportionally — for example, changing an
 interval from `1m` to `5m` reduces that call's rate by roughly 5x.

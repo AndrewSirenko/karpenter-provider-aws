@@ -223,6 +223,14 @@ spec:
             - name: SECURITY_GROUP_REFRESH_INTERVAL
               value: "{{ tpl (toString .) $ }}"
           {{- end }}
+          {{- with .Values.settings.capacityReservationRefreshInterval }}
+            - name: CAPACITY_RESERVATION_REFRESH_INTERVAL
+              value: "{{ tpl (toString .) $ }}"
+          {{- end }}
+          {{- if hasKey .Values.settings "capacityReservationMigrationMaxModifyPerMinute" }}
+            - name: CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_MINUTE
+              value: "{{ .Values.settings.capacityReservationMigrationMaxModifyPerMinute }}"
+          {{- end }}
           {{- with .Values.controller.env }}
             {{- toYaml . | nindent 12 }}
           {{- end }}

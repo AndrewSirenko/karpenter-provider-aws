@@ -61,13 +61,12 @@ import (
 )
 
 const (
-	pollInterval          = time.Minute
-	pendingRequeue        = 5 * time.Second
-	maxModifyCallsPerPass = 10
-	stallThreshold        = 30 * time.Minute
-	initialBackoff        = 5 * time.Minute
-	maxBackoff            = time.Hour
-	unauthorizedBackoff   = 10 * time.Minute
+	pollInterval        = time.Minute
+	pendingRequeue      = 5 * time.Second
+	stallThreshold      = 30 * time.Minute
+	initialBackoff      = 5 * time.Minute
+	maxBackoff          = time.Hour
+	unauthorizedBackoff = 10 * time.Minute
 	// DescribeInstances can lag a Modify, so a missing target isn't trusted until this long after the call.
 	modifyVisibilityGrace = 5 * time.Minute
 	// minRemainingLifetime skips reservations about to end. EC2 ends a reservation up to an hour after its end date,
@@ -119,6 +118,7 @@ type Controller struct {
 	moves             map[string]move
 	usableSince       map[string]time.Time
 	unauthorizedUntil time.Time
+	modifies          []time.Time
 }
 
 func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, instanceProvider instance.Provider,
@@ -687,6 +687,7 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 	var errs []error
 	var issued []*candidate
 	calls, stopped := 0, false
+	budget := c.modifyBudget(ctx)
 	for _, cand := range candidates {
 		nc, inst := cand.nodeClaim, cand.instance
 		reservations, budgets, err := c.prepare(ctx, p, cand)
@@ -698,7 +699,7 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		if _, ok := c.usableSince[inst.ID]; !ok {
 			c.usableSince[inst.ID] = c.clk.Now()
 		}
-		if stopped || calls >= maxModifyCallsPerPass {
+		if stopped || calls >= budget {
 			continue
 		}
 		sort.SliceStable(reservations, func(i, j int) bool {
@@ -732,6 +733,7 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 			continue
 		}
 		calls++
+		c.modifies = append(c.modifies, c.clk.Now())
 		err = c.instanceProvider.ModifyCapacityReservationTarget(ctx, inst.ID, target)
 		// The taint only guards the check-then-Modify window; a pending or queued move never keeps it.
 		errs = append(errs, c.untaint(ctx, p, nodes))
@@ -1030,4 +1032,11 @@ func (c *Controller) publishGauges(p *pass) {
 		MigrationIneligible.Set(float64(p.ineligible[reason]), map[string]string{reasonLabel.Name: reason})
 	}
 	MigrationStalled.Set(float64(p.stalled), map[string]string{})
+}
+
+// modifyBudget returns how many Modify calls this pass may make under the per-minute limit.
+func (c *Controller) modifyBudget(ctx context.Context) int {
+	cutoff := c.clk.Now().Add(-time.Minute)
+	c.modifies = lo.Filter(c.modifies, func(t time.Time, _ int) bool { return t.After(cutoff) })
+	return max(0, options.FromContext(ctx).CapacityReservationMigrationMaxModifyPerMinute-len(c.modifies))
 }

@@ -232,7 +232,7 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 	capacityReservationProvider := capacityreservation.NewProvider(
 		ec2api,
 		operator.Clock,
-		cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval),
+		cache.New(options.FromContext(ctx).CapacityReservationRefreshInterval, awscache.DefaultCleanupInterval),
 		cache.New(awscache.CapacityReservationAvailabilityTTL, awscache.DefaultCleanupInterval),
 	)
 	instanceTypeProvider = instancetype.NewDefaultProvider(

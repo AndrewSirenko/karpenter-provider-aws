@@ -27,6 +27,9 @@ import (
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
+	"github.com/aws/karpenter-provider-aws/pkg/controllers/nodeclass"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
+	"github.com/aws/karpenter-provider-aws/pkg/test"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
 
@@ -158,6 +161,18 @@ var _ = Describe("NodeClass Capacity Reservation Reconciler", func() {
 		Expect(nodeClass.Status.CapacityReservations[0].ID).To(Equal("cr-nil-interruptible"))
 		Expect(nodeClass.Status.CapacityReservations[0].Interruptible).To(BeFalse())
 	})
+	DescribeTable("should refresh capacity reservations at the configured interval",
+		func(interval time.Duration) {
+			nodeClass.Spec.CapacityReservationSelectorTerms = append(nodeClass.Spec.CapacityReservationSelectorTerms, v1.CapacityReservationSelectorTerm{ID: "cr-m5.large-1a-1"})
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ictx := options.ToContext(ctx, test.Options(test.OptionsFields{CapacityReservationRefreshInterval: lo.ToPtr(interval)}))
+			result, err := nodeclass.NewCapacityReservationReconciler(awsEnv.Clock, awsEnv.CapacityReservationProvider).Reconcile(ictx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(interval))
+		},
+		Entry("default 1m", time.Minute),
+		Entry("5m", 5*time.Minute),
+	)
 	It("should resolve capacity reservations by ID", func() {
 		const targetID = "cr-m5.large-1a-1"
 		nodeClass.Spec.CapacityReservationSelectorTerms = append(nodeClass.Spec.CapacityReservationSelectorTerms, v1.CapacityReservationSelectorTerm{
