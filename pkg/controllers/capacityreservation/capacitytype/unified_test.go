@@ -32,6 +32,8 @@ import (
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	"github.com/aws/karpenter-provider-aws/pkg/controllers/capacityreservation/capacitytype"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
+	"github.com/aws/karpenter-provider-aws/pkg/test"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -419,15 +421,17 @@ var _ = Describe("Unified reservation state", func() {
 				makeNode()
 			}
 			n0, sum0 := histogram()
-			// The slot is usable at t=0 for all 12 nodes. 10 move in pass 1, 2 in pass 2, and EC2 covers each on its Modify.
-			for range 4 {
-				ExpectSingletonReconciled(ctx, controller)
-				awsEnv.Clock.Step(time.Minute)
-			}
+			// The slot is usable at t=0 for all 12 nodes. At 1 call per second they're moved at t=0..11 in one pass and all
+			// covered at the poll after the last call, so each observes 11s + poll from the slot becoming usable.
+			lctx := options.ToContext(ctx, test.Options(test.OptionsFields{
+				FeatureGates: test.FeatureGates{ReservedCapacityMigration: lo.ToPtr(true)},
+				CapacityReservationMigrationMaxModifyPerSecond: lo.ToPtr(1),
+			}))
+			ExpectSingletonReconciled(lctx, controller)
 			n, sum := histogram()
 			poll := capacitytype.CoveragePollDelay.Seconds()
-			// Pass 1 observes the poll delay; pass 2 starts a minute after pass 1 ended and also waits for its poll.
-			expected := 10*poll + 2*(60+2*poll)
+			// Measured from each Modify call instead, the sum would be 66s lower.
+			expected := 12 * (11 + poll)
 			GinkgoWriter.Printf("observations %d, sum %vs, expected %vs\n", n-n0, sum-sum0, expected)
 			Expect(n - n0).To(Equal(uint64(12)))
 			Expect(sum - sum0).To(BeNumerically("~", expected, 1.0))

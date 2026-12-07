@@ -336,39 +336,46 @@ var _ = Describe("Migration", func() {
 			Expect(modifyCalls()).To(Equal(2))
 			Expect(awsEnv.CapacityReservationProvider.GetAvailableInstanceCount("cr-1")).To(Equal(0))
 		})
-		It("should make at most 10 Modify calls per minute by default, across passes", func() {
-			cr := reservation("cr-1", 20)
+		// maxPerSecond is the most Modify calls in any one-second window.
+		maxPerSecond := func(calls []time.Time) int {
+			return lo.Max(lo.Map(calls, func(start time.Time, _ int) int {
+				return lo.CountBy(calls, func(t time.Time) bool { return !t.Before(start) && t.Before(start.Add(time.Second)) })
+			}))
+		}
+		It("should pace Modify calls at 10 per second by default and move every eligible node in one pass", func() {
+			cr := reservation("cr-1", 30)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			for range 11 {
+			for range 25 {
 				makeNode()
 			}
-			ExpectSingletonReconciled(ctx, controller)
-			Expect(modifyCalls()).To(Equal(10))
-			// A requeue within the same minute gets no new budget.
-			awsEnv.Clock.Step(5 * time.Second)
-			ExpectSingletonReconciled(ctx, controller)
-			Expect(modifyCalls()).To(Equal(10))
-			awsEnv.Clock.Step(time.Minute)
-			ExpectSingletonReconciled(ctx, controller)
-			Expect(modifyCalls()).To(Equal(11))
+			var calls []time.Time
+			spy := &modifySpy{Provider: awsEnv.InstanceProvider, before: func(string) { calls = append(calls, awsEnv.Clock.Now()) }}
+			start := awsEnv.Clock.Now()
+			ExpectSingletonReconciled(ctx, capacitytype.NewController(awsEnv.Clock, env.Client, cloudProvider, spy, awsEnv.CapacityReservationProvider, recorder))
+			Expect(modifyCalls()).To(Equal(25))
+			Expect(maxPerSecond(calls)).To(Equal(10))
+			Expect(calls[len(calls)-1].Sub(start)).To(BeNumerically(">=", 2*time.Second))
 		})
-		DescribeTable("should follow the configured Modify calls per minute",
-			func(limit, expected int) {
+		DescribeTable("should follow the configured Modify calls per second",
+			func(limit, expected, perSecond int) {
 				cr := reservation("cr-1", 20)
 				setReservations([]ec2types.CapacityReservation{cr}, cr)
 				nodes := lo.Times(5, func(_ int) *corev1.Node { _, node, _ := makeNode(); return node })
 				lctx := options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{ReservedCapacityMigration: lo.ToPtr(true)},
-					CapacityReservationMigrationMaxModifyPerMinute: lo.ToPtr(limit),
+					CapacityReservationMigrationMaxModifyPerSecond: lo.ToPtr(limit),
 				}))
-				ExpectSingletonReconciled(lctx, controller)
+				var calls []time.Time
+				spy := &modifySpy{Provider: awsEnv.InstanceProvider, before: func(string) { calls = append(calls, awsEnv.Clock.Now()) }}
+				ExpectSingletonReconciled(lctx, capacitytype.NewController(awsEnv.Clock, env.Client, cloudProvider, spy, awsEnv.CapacityReservationProvider, recorder))
 				Expect(modifyCalls()).To(Equal(expected))
+				Expect(maxPerSecond(calls)).To(Equal(perSecond))
 				Expect(lo.CountBy(nodes, func(node *corev1.Node) bool {
 					return ExpectExists(ctx, env.Client, node).Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved
 				})).To(Equal(expected))
 			},
-			Entry("2 per minute", 2, 2),
-			Entry("0 pauses migration", 0, 0),
+			Entry("2 per second", 2, 5, 2),
+			Entry("0 pauses migration", 0, 0, 0),
 		)
 		It("should pick the reservation with the most free slots, then the lowest ID", func() {
 			a, b, c := reservation("cr-a", 1), reservation("cr-b", 3), reservation("cr-c", 3)

@@ -35,7 +35,7 @@ func (o *Options) Validate() error {
 		o.validateSubnetRefreshInterval(),
 		o.validateSecurityGroupRefreshInterval(),
 		o.validateCapacityReservationRefreshInterval(),
-		o.validateCapacityReservationMigrationMaxModifyPerMinute(),
+		o.validateCapacityReservationMigrationMaxModifyPerSecond(),
 	)
 }
 
@@ -67,9 +67,9 @@ func (o *Options) validateCapacityReservationRefreshInterval() error {
 	return nil
 }
 
-func (o *Options) validateCapacityReservationMigrationMaxModifyPerMinute() error {
-	if o.CapacityReservationMigrationMaxModifyPerMinute < 0 {
-		return fmt.Errorf("capacity-reservation-migration-max-modify-per-minute cannot be negative")
+func (o *Options) validateCapacityReservationMigrationMaxModifyPerSecond() error {
+	if o.CapacityReservationMigrationMaxModifyPerSecond < 0 {
+		return fmt.Errorf("capacity-reservation-migration-max-modify-per-second cannot be negative")
 	}
 	return nil
 }

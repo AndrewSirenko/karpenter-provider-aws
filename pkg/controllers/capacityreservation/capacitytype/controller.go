@@ -160,6 +160,9 @@ type pass struct {
 	usable      sets.Set[string] // instances that saw a free compatible slot this pass
 	stalled     int
 	requeue     bool
+	// start is when the pass began; a slot found free in this pass was usable from then, however long the node waited
+	// for the Modify rate limit.
+	start time.Time
 }
 
 type candidate struct {
@@ -192,6 +195,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		endTimes:    map[string]*time.Time{},
 		ineligible:  map[string]int{},
 		usable:      sets.New[string](),
+		start:       c.clk.Now(),
 	}
 	c.prune(byID)
 	migrating := MigrationEnabled(ctx)
@@ -710,8 +714,7 @@ func (c *Controller) compatibleReservations(ctx context.Context, p *pass, nodeCl
 func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candidate) []error {
 	var errs []error
 	var issued []*candidate
-	calls, stopped := 0, false
-	budget := c.modifyBudget(ctx)
+	stopped := false
 	for _, cand := range candidates {
 		nc, inst := cand.nodeClaim, cand.instance
 		reservations, budgets, err := c.prepare(ctx, p, cand)
@@ -721,9 +724,9 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		}
 		p.usable.Insert(inst.ID)
 		if _, ok := c.usableSince[inst.ID]; !ok {
-			c.usableSince[inst.ID] = c.clk.Now()
+			c.usableSince[inst.ID] = p.start
 		}
-		if stopped || calls >= budget {
+		if stopped || !c.waitForModify(ctx) {
 			continue
 		}
 		sort.SliceStable(reservations, func(i, j int) bool {
@@ -765,7 +768,6 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 			errs = append(errs, err, c.revert(ctx, nc))
 			continue
 		}
-		calls++
 		c.modifies = append(c.modifies, c.clk.Now())
 		err = c.instanceProvider.ModifyCapacityReservationTarget(ctx, inst.ID, target)
 		logger := log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc), "capacity-reservation-id", target)
@@ -1038,9 +1040,19 @@ func (c *Controller) publishGauges(p *pass) {
 	MigrationStalled.Set(float64(p.stalled), map[string]string{})
 }
 
-// modifyBudget returns how many Modify calls this pass may make under the per-minute limit.
-func (c *Controller) modifyBudget(ctx context.Context) int {
-	cutoff := c.clk.Now().Add(-time.Minute)
-	c.modifies = lo.Filter(c.modifies, func(t time.Time, _ int) bool { return t.After(cutoff) })
-	return max(0, options.FromContext(ctx).CapacityReservationMigrationMaxModifyPerMinute-len(c.modifies))
+// waitForModify blocks until another Modify call fits under the per-second limit. It returns false when the limit is 0,
+// which pauses migration.
+func (c *Controller) waitForModify(ctx context.Context) bool {
+	limit := options.FromContext(ctx).CapacityReservationMigrationMaxModifyPerSecond
+	if limit <= 0 {
+		return false
+	}
+	for {
+		cutoff := c.clk.Now().Add(-time.Second)
+		c.modifies = lo.Filter(c.modifies, func(t time.Time, _ int) bool { return t.After(cutoff) })
+		if len(c.modifies) < limit {
+			return true
+		}
+		c.clk.Sleep(c.modifies[0].Sub(cutoff))
+	}
 }

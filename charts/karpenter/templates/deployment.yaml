@@ -227,9 +227,9 @@ spec:
             - name: CAPACITY_RESERVATION_REFRESH_INTERVAL
               value: "{{ tpl (toString .) $ }}"
           {{- end }}
-          {{- if hasKey .Values.settings "capacityReservationMigrationMaxModifyPerMinute" }}
-            - name: CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_MINUTE
-              value: "{{ .Values.settings.capacityReservationMigrationMaxModifyPerMinute }}"
+          {{- if hasKey .Values.settings "capacityReservationMigrationMaxModifyPerSecond" }}
+            - name: CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_SECOND
+              value: "{{ .Values.settings.capacityReservationMigrationMaxModifyPerSecond }}"
           {{- end }}
           {{- with .Values.controller.env }}
             {{- toYaml . | nindent 12 }}

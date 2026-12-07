@@ -71,7 +71,7 @@ var _ = Describe("Options", func() {
 			"--subnet-refresh-interval", "15m",
 			"--security-group-refresh-interval", "15m",
 			"--capacity-reservation-refresh-interval", "5m",
-			"--capacity-reservation-migration-max-modify-per-minute", "3")
+			"--capacity-reservation-migration-max-modify-per-second", "3")
 		Expect(err).ToNot(HaveOccurred())
 		expectOptionsEqual(opts, test.Options(test.OptionsFields{
 			ClusterCABundle:                    lo.ToPtr("env-bundle"),
@@ -88,7 +88,7 @@ var _ = Describe("Options", func() {
 			SubnetRefreshInterval:              lo.ToPtr(15 * time.Minute),
 			SecurityGroupRefreshInterval:       lo.ToPtr(15 * time.Minute),
 			CapacityReservationRefreshInterval: lo.ToPtr(5 * time.Minute),
-			CapacityReservationMigrationMaxModifyPerMinute: lo.ToPtr(3),
+			CapacityReservationMigrationMaxModifyPerSecond: lo.ToPtr(3),
 		}))
 	})
 	It("should correctly fallback to env vars when CLI flags aren't set", func() {
@@ -106,7 +106,7 @@ var _ = Describe("Options", func() {
 		os.Setenv("SUBNET_REFRESH_INTERVAL", "15m")
 		os.Setenv("SECURITY_GROUP_REFRESH_INTERVAL", "15m")
 		os.Setenv("CAPACITY_RESERVATION_REFRESH_INTERVAL", "2m")
-		os.Setenv("CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_MINUTE", "0")
+		os.Setenv("CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_SECOND", "0")
 
 		// Add flags after we set the environment variables so that the parsing logic correctly refers
 		// to the new environment variable values
@@ -128,7 +128,7 @@ var _ = Describe("Options", func() {
 			SubnetRefreshInterval:              lo.ToPtr(15 * time.Minute),
 			SecurityGroupRefreshInterval:       lo.ToPtr(15 * time.Minute),
 			CapacityReservationRefreshInterval: lo.ToPtr(2 * time.Minute),
-			CapacityReservationMigrationMaxModifyPerMinute: lo.ToPtr(0),
+			CapacityReservationMigrationMaxModifyPerSecond: lo.ToPtr(0),
 		}))
 	})
 
@@ -137,7 +137,7 @@ var _ = Describe("Options", func() {
 		err := opts.Parse(fs, "--cluster-name", "test-cluster")
 		Expect(err).ToNot(HaveOccurred())
 		Expect(opts.CapacityReservationRefreshInterval).To(Equal(time.Minute))
-		Expect(opts.CapacityReservationMigrationMaxModifyPerMinute).To(Equal(10))
+		Expect(opts.CapacityReservationMigrationMaxModifyPerSecond).To(Equal(10))
 	})
 
 	It("should correctly use default ami-refresh-interval when not specified", func() {
@@ -299,8 +299,8 @@ var _ = Describe("Options", func() {
 			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--capacity-reservation-refresh-interval", "30s")
 			Expect(err).To(HaveOccurred())
 		})
-		It("should fail when capacity-reservation-migration-max-modify-per-minute is negative", func() {
-			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--capacity-reservation-migration-max-modify-per-minute", "-1")
+		It("should fail when capacity-reservation-migration-max-modify-per-second is negative", func() {
+			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--capacity-reservation-migration-max-modify-per-second", "-1")
 			Expect(err).To(HaveOccurred())
 		})
 	})
@@ -322,6 +322,6 @@ func expectOptionsEqual(optsA *options.Options, optsB *options.Options) {
 	Expect(optsA.SubnetRefreshInterval).To(Equal(optsB.SubnetRefreshInterval))
 	Expect(optsA.SecurityGroupRefreshInterval).To(Equal(optsB.SecurityGroupRefreshInterval))
 	Expect(optsA.CapacityReservationRefreshInterval).To(Equal(optsB.CapacityReservationRefreshInterval))
-	Expect(optsA.CapacityReservationMigrationMaxModifyPerMinute).To(Equal(optsB.CapacityReservationMigrationMaxModifyPerMinute))
+	Expect(optsA.CapacityReservationMigrationMaxModifyPerSecond).To(Equal(optsB.CapacityReservationMigrationMaxModifyPerSecond))
 	Expect(optsA.FeatureGates.NodeClassCEL).To(Equal(optsB.FeatureGates.NodeClassCEL))
 }

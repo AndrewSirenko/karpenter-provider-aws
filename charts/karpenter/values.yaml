@@ -247,10 +247,10 @@ settings:
   # -- How often Karpenter refreshes capacity reservation data from EC2. Increasing this value will reduce the number of
   # DescribeCapacityReservations API calls at the cost of discovering new, freed or cancelled capacity reservations later. Must be at least 1m.
   capacityReservationRefreshInterval: 1m
-  # -- The maximum number of ModifyInstanceCapacityReservationAttributes API calls per minute used to move running nodes into
+  # -- The maximum number of ModifyInstanceCapacityReservationAttributes API calls per second used to move running nodes into
   # capacity reservations. Lowering it reduces mutating EC2 API calls at the cost of moving large fleets more slowly. 0 pauses migration.
   # Only used with the reservedCapacityMigration AWS feature gate.
-  capacityReservationMigrationMaxModifyPerMinute: 10
+  capacityReservationMigrationMaxModifyPerSecond: 10
   # -- Feature Gate configuration values. Feature Gates will follow the same graduation process and requirements as feature gates
   # in Kubernetes. More information here https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#feature-gates-for-alpha-or-beta-features.
   featureGates:
