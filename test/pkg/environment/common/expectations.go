@@ -493,8 +493,12 @@ func (env *Environment) ExpectPodMetrics() (res []PrometheusMetric) {
 	localPort := rand.IntnRange(1024, 49151)
 	env.ExpectPodPortForwarded(ctx, env.ExpectActiveKarpenterPod(), 8080, localPort)
 
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", localPort))
-	Expect(err).ToNot(HaveOccurred())
+	// The forwarder can report ready a moment before it accepts connections.
+	var resp *http.Response
+	Eventually(func() (err error) {
+		resp, err = http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", localPort))
+		return err
+	}).WithTimeout(10 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
 	reader := bufio.NewReader(resp.Body)
 	defer resp.Body.Close()
 	for {
