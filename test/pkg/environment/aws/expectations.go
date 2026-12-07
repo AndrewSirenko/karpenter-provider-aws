@@ -915,7 +915,7 @@ func (env *Environment) ExpectCapacityReservationCreatedIn(instanceType, zone st
 }
 
 // capacityReservationTags tags every E2E reservation with its cluster, plus any tags in CAPACITY_RESERVATION_TAGS
-// (k1=v1,k2=v2), so leaked reservations can be found and cancelled.
+// (k1=v1,k2=v2), so leaked reservations can be found and canceled.
 func (env *Environment) capacityReservationTags() []ec2types.Tag {
 	tags := []ec2types.Tag{{Key: lo.ToPtr("testing/cluster"), Value: lo.ToPtr(env.ClusterName)}}
 	for _, kv := range strings.Split(os.Getenv("CAPACITY_RESERVATION_TAGS"), ",") {
