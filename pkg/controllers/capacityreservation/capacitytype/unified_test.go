@@ -21,7 +21,6 @@ import (
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -271,7 +270,7 @@ var _ = Describe("Unified reservation state", func() {
 			cr := reservation("cr-1", 5)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
 			nc, node, _ := makeNode()
-			makeNode()
+			nc2, node2, _ := makeNode()
 			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Fault: smithy.FaultClient}, fake.MaxCalls(0))
 			ExpectSingletonReconciled(ctx, controller)
 			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(1))
@@ -279,20 +278,29 @@ var _ = Describe("Unified reservation state", func() {
 			recorder.ForEachEvent(func(evt events.Event) {
 				if evt.Reason == capacitytype.EventReasonUnauthorized {
 					Expect(evt.Type).To(Equal(corev1.EventTypeWarning))
-					_, onNodeClass := evt.InvolvedObject.(*v1.EC2NodeClass)
-					kinds = append(kinds, lo.Ternary(onNodeClass, "EC2NodeClass", "NodeClaim"))
+					Expect(evt.Message).To(Equal("Missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing in-place capacity reservation migration for 10m0s"))
+					switch evt.InvolvedObject.(type) {
+					case *v1.EC2NodeClass:
+						kinds = append(kinds, "EC2NodeClass")
+					case *karpv1.NodeClaim:
+						kinds = append(kinds, "NodeClaim")
+					}
 				}
 			})
-			Expect(kinds).To(ContainElement("EC2NodeClass"))
+			Expect(kinds).To(ConsistOf("EC2NodeClass", "NodeClaim"))
 			ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 1, map[string]string{"result": "unauthorized", "case": "on_demand"})
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
-			expectUntainted(node)
 
 			for range 9 {
 				awsEnv.Clock.Step(time.Minute)
 				ExpectSingletonReconciled(ctx, controller)
 			}
 			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(1))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.SuccessfulCalls()).To(Equal(0))
+			expectOnDemand(nc, node)
+			expectOnDemand(nc2, node2)
+			expectUntainted(node)
+			expectUntainted(node2)
 
 			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.Error.Reset()
 			awsEnv.Clock.Step(2 * time.Minute)
