@@ -204,7 +204,7 @@ func runReserved(r *perf.Run) {
 	}
 	byZone := lo.CountValuesBy(onDemand, func(n corev1.Node) string { return n.Labels[corev1.LabelTopologyZone] })
 	migrateReservations := lo.Map(lo.Keys(byZone), func(zone string, i int) kwokec2.CapacityReservation {
-		return kwokec2.CapacityReservation{ID: fmt.Sprintf("cr-%s-migrate-%d", runTag, i), InstanceType: instanceType, AvailabilityZone: zone,
+		return kwokec2.CapacityReservation{ID: reservationID(fmt.Sprintf("%s-migrate", runTag), i), InstanceType: instanceType, AvailabilityZone: zone,
 			TotalInstanceCount: int32(byZone[zone]), Tags: map[string]string{reservedTag: runTag}} //nolint:gosec // node counts are far below MaxInt32
 	})
 	initial := lo.SliceToMap(nodes, func(n corev1.Node) (string, string) { return n.Name, n.Labels[karpv1.CapacityTypeLabelKey] })
@@ -253,6 +253,16 @@ func modifyLimit() float64 {
 	return 10
 }
 
+// reservationID builds a synthetic ODCR ID the EC2NodeClass status accepts (^cr-[0-9a-z]+$) from a prefix and an index.
+func reservationID(prefix string, i int) string {
+	return "cr-" + strings.Map(func(r rune) rune {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') {
+			return r
+		}
+		return -1
+	}, strings.TrimPrefix(strings.ToLower(prefix), "cr-")) + strconv.Itoa(i)
+}
+
 // spread splits slots across zones into one reservation per zone.
 func spread(prefix, instanceType string, zones []string, slots int, runTag string) []kwokec2.CapacityReservation {
 	return lo.FilterMap(zones, func(zone string, i int) (kwokec2.CapacityReservation, bool) {
@@ -260,7 +270,7 @@ func spread(prefix, instanceType string, zones []string, slots int, runTag strin
 		if i < slots%len(zones) {
 			count++
 		}
-		return kwokec2.CapacityReservation{ID: fmt.Sprintf("%s-%d", prefix, i), InstanceType: instanceType, AvailabilityZone: zone,
+		return kwokec2.CapacityReservation{ID: reservationID(prefix, i), InstanceType: instanceType, AvailabilityZone: zone,
 			TotalInstanceCount: int32(count), Tags: map[string]string{reservedTag: runTag}}, count > 0 //nolint:gosec // slot counts are far below MaxInt32
 	})
 }
