@@ -16,6 +16,7 @@ package capacityreservation
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -25,8 +26,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
@@ -42,6 +45,7 @@ var NodePool *karpv1.NodePool
 
 const migrationTimeout = 8 * time.Minute
 
+//nolint:gocyclo
 func RegisterTests() bool {
 	return Describe("Capacity Reservation Migration", Label("needs:capacity-reservation"), func() {
 		var selectorTag string
@@ -120,6 +124,14 @@ func RegisterTests() bool {
 			GinkgoHelper()
 			return launchOnDemandIn(cr.InstanceType, cr.Zone, requirements...)
 		}
+		nodeClaimFor := func(node *corev1.Node) *karpv1.NodeClaim {
+			GinkgoHelper()
+			ncs := &karpv1.NodeClaimList{}
+			Expect(Env.Client.List(Env.Context, ncs)).To(Succeed())
+			nc, ok := lo.Find(ncs.Items, func(nc karpv1.NodeClaim) bool { return nc.Status.ProviderID == node.Spec.ProviderID })
+			Expect(ok).To(BeTrue(), fmt.Sprintf("no NodeClaim for node %s", node.Name))
+			return &nc
+		}
 		// stopIfReplaced ends an Eventually or Consistently as soon as the node or its NodeClaim is deleted or replaced.
 		stopIfReplaced := func(node *corev1.Node, nodeClaim *karpv1.NodeClaim) *corev1.Node {
 			n := &corev1.Node{}
@@ -136,8 +148,9 @@ func RegisterTests() bool {
 		}
 		eventuallyReservedIn := func(node *corev1.Node, id string) {
 			GinkgoHelper()
+			nodeClaim := nodeClaimFor(node)
 			Eventually(func(g Gomega) {
-				n := stopIfReplaced(node, nil)
+				n := stopIfReplaced(node, nodeClaim)
 				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeReserved))
 				g.Expect(n.Labels).To(HaveKeyWithValue(v1.LabelCapacityReservationID, id))
 			}).WithTimeout(migrationTimeout).WithPolling(10 * time.Second).Should(Succeed())
@@ -166,6 +179,44 @@ func RegisterTests() bool {
 				g.Expect(instance.CapacityReservationId).To(BeNil())
 				g.Expect(instance.CapacityReservationSpecification.CapacityReservationTarget).To(BeNil())
 			}).WithTimeout(duration).WithPolling(20 * time.Second).Should(Succeed())
+		}
+		// consistentlyStaysReserved checks the node stays in place, covered by the reservation and labeled reserved.
+		consistentlyStaysReserved := func(node *corev1.Node, id string, duration time.Duration) {
+			GinkgoHelper()
+			nodeClaim := nodeClaimFor(node)
+			Consistently(func(g Gomega) {
+				n := stopIfReplaced(node, nodeClaim)
+				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeReserved))
+				g.Expect(n.Labels).To(HaveKeyWithValue(v1.LabelCapacityReservationID, id))
+				g.Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.Key == v1.TaintKeyCapacityReservationMigration })).To(BeFalse())
+				g.Expect(lo.FromPtr(Env.GetInstance(node.Name).CapacityReservationId)).To(Equal(id))
+			}).WithTimeout(duration).WithPolling(20 * time.Second).Should(Succeed())
+		}
+		// moveInPlace launches an on-demand node and moves it into a new reservation.
+		moveInPlace := func() (*corev1.Node, *corev1.Pod, aws.CapacityReservation) {
+			GinkgoHelper()
+			cr := createReservation()
+			node, pod := launchOnDemand(cr)
+			selectReservation(cr.ID)
+			eventuallyReservedIn(node, cr.ID)
+			return node, pod, cr
+		}
+		controllerImage := func() string {
+			GinkgoHelper()
+			d := &appsv1.Deployment{}
+			Expect(Env.Client.Get(Env.Context, types.NamespacedName{Namespace: "kube-system", Name: "karpenter"}, d)).To(Succeed())
+			return d.Spec.Template.Spec.Containers[0].Image
+		}
+		setControllerImage := func(image string) {
+			GinkgoHelper()
+			Env.RequireInClusterController("changing the controller image")
+			d := &appsv1.Deployment{}
+			Expect(Env.Client.Get(Env.Context, types.NamespacedName{Namespace: "kube-system", Name: "karpenter"}, d)).To(Succeed())
+			stored := d.DeepCopy()
+			d.Spec.Template.Spec.Containers[0].Image = image
+			By(fmt.Sprintf("setting the controller image to %s", image))
+			Expect(Env.Client.Patch(Env.Context, d, client.StrategicMergeFrom(stored))).To(Succeed())
+			Env.EventuallyExpectKarpenterRestarted()
 		}
 		// migrationMetric sums a capacity reservation migration metric over the series that match the labels.
 		migrationMetric := func(name string, labels map[string]string) float64 {
@@ -196,7 +247,7 @@ func RegisterTests() bool {
 			Expect(instance.CapacityReservationSpecification.CapacityReservationPreference).To(Equal(ec2types.CapacityReservationPreferenceCapacityReservationsOnly))
 			Expect(lo.FromPtr(instance.CapacityReservationSpecification.CapacityReservationTarget.CapacityReservationId)).To(Equal(cr.ID))
 		})
-		It("should move a node into a new reservation after its reservation is cancelled", func() {
+		It("should move a node into a new reservation after its reservation is canceled", func() {
 			cr := createReservation()
 			node, pod := launchOnDemand(cr)
 			selectReservation(cr.ID)
@@ -307,6 +358,129 @@ func RegisterTests() bool {
 			eventuallyReservedIn(node, cr.ID)
 			expectSameNodeAndPod(node, pod)
 			Expect(lo.FromPtr(Env.GetInstance(node.Name).CapacityReservationId)).To(Equal(cr.ID))
+		})
+		// Consolidation sees the reservation as a cheaper offering as soon as the EC2NodeClass lists it, so it can race the
+		// move and replace the node instead.
+		It("should move a node in place rather than replace it when consolidation is on", Label("prefer-migration"), func() {
+			NodePool.Spec.Disruption.ConsolidationPolicy = karpv1.ConsolidationPolicyWhenEmptyOrUnderutilized
+			NodePool.Spec.Disruption.ConsolidateAfter = karpv1.MustParseNillableDuration("0s")
+			cr := createReservation()
+			node, pod := launchOnDemand(cr)
+			nodeClaim := nodeClaimFor(node)
+
+			selectReservation(cr.ID)
+			eventuallyReservedIn(node, cr.ID)
+			expectSameNodeAndPod(node, pod)
+			Expect(Env.ExpectNodeClaimCount("==", 1)[0].UID).To(Equal(nodeClaim.UID))
+		})
+		It("should move a node in place once the migration gate turns on", Label("gate-on"), func() {
+			setMigration(false)
+			cr := createReservation()
+			node, pod := launchOnDemand(cr)
+			selectReservation(cr.ID)
+			eventuallySelected(cr.ID)
+			consistentlyNotMoved(node, 2*time.Minute)
+
+			setMigration(true)
+			eventuallyReservedIn(node, cr.ID)
+			expectSameNodeAndPod(node, pod)
+		})
+		Context("No reverse move", Label("no-reverse"), func() {
+			It("should keep a moved node reserved and in place after the migration gate turns off", func() {
+				node, pod, cr := moveInPlace()
+				setMigration(false)
+				consistentlyStaysReserved(node, cr.ID, 5*time.Minute)
+				expectSameNodeAndPod(node, pod)
+			})
+			It("should keep a moved node reserved and in place after a downgrade to a release without migration", Label("downgrade"), func() {
+				downgrade := lo.CoalesceOrEmpty(os.Getenv("DOWNGRADE_CONTROLLER_IMAGE"), "public.ecr.aws/karpenter/controller:1.15.3")
+				node, pod, cr := moveInPlace()
+				image := controllerImage()
+				DeferCleanup(func() {
+					if controllerImage() != image {
+						setControllerImage(image)
+					}
+				})
+				setControllerImage(downgrade)
+				consistentlyStaysReserved(node, cr.ID, 5*time.Minute)
+				expectSameNodeAndPod(node, pod)
+				setControllerImage(image)
+			})
+		})
+		It("should leave nodes alone when no NodePool allows reserved and the EC2NodeClass selects no reservations", Label("no-noise"), func() {
+			NodeClass.Spec.CapacityReservationSelectorTerms = nil
+			NodePool.Spec.Template.Spec.Requirements = append(lo.Reject(NodePool.Spec.Template.Spec.Requirements, func(r karpv1.NodeSelectorRequirementWithMinValues, _ int) bool {
+				return r.Key == karpv1.CapacityTypeLabelKey
+			}), karpv1.NodeSelectorRequirementWithMinValues{Key: karpv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpv1.CapacityTypeOnDemand}})
+			// A free open reservation the nodes would match if they launched with preference open.
+			cr := createReservation()
+			_, err := Env.EC2API.ModifyCapacityReservation(Env.Context, &ec2.ModifyCapacityReservationInput{
+				CapacityReservationId: lo.ToPtr(cr.ID),
+				InstanceMatchCriteria: ec2types.InstanceMatchCriteriaOpen,
+			})
+			Expect(err).ToNot(HaveOccurred())
+
+			start := time.Now().Add(-time.Second)
+			attempts := migrationMetric("attempts_total", nil)
+			opts := coretest.PodOptions{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "no-noise"}},
+				PodAntiRequirements: []corev1.PodAffinityTerm{{
+					TopologyKey:   corev1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "no-noise"}},
+				}},
+			}
+			pods := lo.Times(3, func(int) *corev1.Pod { return pinnedPod(cr.InstanceType, cr.Zone, opts) })
+			Env.ExpectCreated(NodeClass, NodePool)
+			for _, pod := range pods {
+				Env.ExpectCreated(pod)
+			}
+			Env.EventuallyExpectHealthy(pods...)
+			nodes := Env.ExpectCreatedNodeCount("==", 3)
+
+			Consistently(func(g Gomega) {
+				for _, node := range nodes {
+					stopIfReplaced(node, nil)
+					instance := Env.GetInstance(node.Name)
+					g.Expect(instance.CapacityReservationId).To(BeNil())
+					g.Expect(instance.CapacityReservationSpecification.CapacityReservationPreference).To(Equal(ec2types.CapacityReservationPreferenceNone))
+					g.Expect(instance.CapacityReservationSpecification.CapacityReservationTarget).To(BeNil())
+				}
+			}).WithTimeout(10 * time.Minute).WithPolling(30 * time.Second).Should(Succeed())
+			Expect(migrationMetric("attempts_total", nil)).To(Equal(attempts))
+			Expect(migrationMetric("ineligible", nil)).To(BeZero())
+			events := &corev1.EventList{}
+			Expect(Env.Client.List(Env.Context, events)).To(Succeed())
+			Expect(lo.Filter(events.Items, func(e corev1.Event, _ int) bool {
+				return strings.HasPrefix(e.Reason, "CapacityReservationMigration") && e.CreationTimestamp.After(start)
+			})).To(BeEmpty())
+		})
+		It("should keep a node through its reservation's end date, then relabel it on-demand", Label("up1"), func() {
+			node, pod, cr := moveInPlace()
+			nodeClaim := nodeClaimFor(node)
+			end := time.Now().Add(6 * time.Minute).UTC().Truncate(time.Second)
+			By(fmt.Sprintf("ending reservation %s at %s", cr.ID, end.Format(time.RFC3339)))
+			_, err := Env.EC2API.ModifyCapacityReservation(Env.Context, &ec2.ModifyCapacityReservationInput{
+				CapacityReservationId: lo.ToPtr(cr.ID),
+				EndDateType:           ec2types.EndDateTypeLimited,
+				EndDate:               lo.ToPtr(end),
+			})
+			Expect(err).ToNot(HaveOccurred())
+
+			// EC2 can end the reservation up to an hour after its end date and covers the node until then.
+			Eventually(func(g Gomega) {
+				stopIfReplaced(node, nodeClaim)
+				out, err := Env.EC2API.DescribeCapacityReservations(Env.Context, &ec2.DescribeCapacityReservationsInput{CapacityReservationIds: []string{cr.ID}})
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(out.CapacityReservations[0].State).ToNot(Equal(ec2types.CapacityReservationStateActive))
+			}).WithTimeout(time.Until(end) + time.Hour).WithPolling(10 * time.Second).Should(Succeed())
+			By("EC2 ended the reservation")
+			Eventually(func(g Gomega) {
+				n := stopIfReplaced(node, nodeClaim)
+				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
+				g.Expect(n.Labels).ToNot(HaveKey(v1.LabelCapacityReservationID))
+			}).WithTimeout(3 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+			Consistently(func(_ Gomega) { stopIfReplaced(node, nodeClaim) }).WithTimeout(time.Minute).WithPolling(10 * time.Second).Should(Succeed())
+			expectSameNodeAndPod(node, pod)
 		})
 	})
 }
