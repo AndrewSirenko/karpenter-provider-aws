@@ -89,9 +89,19 @@ karpenter_build_info{commit="abc123",version="v1"} 1
 aws_sdk_go_request_total{action="DescribeInstanceTypes",code="200",service="EC2"} %d
 aws_sdk_go_request_total{action="GetParameter",code="200",service="SSM"} %d
 aws_sdk_go_request_total{action="ReceiveMessage",code="200",service="SQS"} %d
+# TYPE kwok_ec2_calls_total counter
+kwok_ec2_calls_total{action="ModifyInstanceCapacityReservationAttributes",dry_run="false"} %d
+kwok_ec2_calls_total{action="ModifyInstanceCapacityReservationAttributes",dry_run="true"} 1
+kwok_ec2_calls_total{action="DescribeInstances",dry_run="false"} %d
+# TYPE kwok_ec2_max_calls_per_second gauge
+kwok_ec2_max_calls_per_second{action="ModifyInstanceCapacityReservationAttributes"} 10
+# TYPE karpenter_capacity_reservation_migration_completed_total counter
+karpenter_capacity_reservation_migration_completed_total{case="on_demand"} %d
+# TYPE rest_client_requests_total counter
+rest_client_requests_total{code="200",host="api",method="PATCH"} %d
 # TYPE go_goroutines gauge
 go_goroutines 40
-`, n, ec2PerScrape*n, n, 100*n)
+`, n, ec2PerScrape*n, n, 100*n, 10*n, n, 10*n, 3*10*n)
 }
 
 const ns = "kube-system"
@@ -162,6 +172,23 @@ var _ = perf.Suite(func() *perf.Provider {
 	Expect(string(b)).To(ContainSubstring("CLUSTER_NAME='seams-cluster'"), "ReproEnv reaches the repro line")
 }))
 
+// The reserved metrics read KWOK's EC2 counters (kept by Capture "kwok_ec2_") and the migration metrics.
+var _ = perf.Suite(func() *perf.Provider {
+	return provider(perf.Levels{"kwok/scaleOut": {performancev2.ModifyCallsPerMove.Experimental(1.01), performancev2.ModifyMaxPerSecond.Experimental(10.5)}})
+}, fakeScenario("kwok", func(rep *perf.Result) {
+	Expect(rep).ToNot(BeNil())
+	moves := float64(rep.Counter("karpenter_capacity_reservation_migration_completed_total", nil))
+	Expect(moves).To(BeNumerically(">=", 20), "a delta over at least 3 scrapes")
+	Expect(performancev2.ModifyCalls.Value(rep)).To(Equal(moves))
+	Expect(performancev2.ModifyCallsPerMove.Value(rep)).To(Equal(1.0))
+	Expect(performancev2.ModifyDryRuns.Value(rep)).To(BeZero(), "a counter that didn't move has no delta")
+	Expect(performancev2.ModifyMaxPerSecond.Value(rep)).To(Equal(10.0))
+	Expect(performancev2.DescribeInstancesCalls.Value(rep)).To(Equal(moves / 10))
+	Expect(performancev2.KubePatchesPerMove.Value(rep)).To(Equal(3.0))
+	Expect(rep.Gates).To(ContainElement(SatisfyAll(HaveField("Metric", "modify_calls_per_move"), HaveField("Value", 1.0), HaveField("Passed", true))))
+	Expect(rep.Gates).To(ContainElement(SatisfyAll(HaveField("Metric", "modify_max_per_second"), HaveField("Value", 10.0), HaveField("Passed", true))))
+}))
+
 // The plugin's TimeoutScale stretches the scenarios' waits.
 var _ = perf.Suite(func() *perf.Provider {
 	return provider(perf.Levels{"timeouts/scaleOut": {}})
@@ -189,14 +216,14 @@ var _ = Describe("AWS plugin", func() {
 			HaveField("Key", v1.LabelInstanceCategory), HaveField("Values", ConsistOf("c", "m", "r")))))
 		Expect(np.Spec.Template.Spec.ExpireAfter).To(Equal(karpv1.MustParseNillableDuration("Never")))
 	})
-	It("enables every core scenario and passes validation and the evidence check, so no Stable gate lacks a planted regression", func() {
+	It("enables every core and AWS scenario and passes validation and the evidence check, so no Stable gate lacks a planted regression", func() {
 		p := performancev2.AWS(env.Clients{})
-		for _, s := range scenarios.All {
+		for _, s := range performancev2.Scenarios {
 			for _, ph := range s.Phases {
 				Expect(p.Levels).To(HaveKey(s.Name+"/"+ph.Name), "levels for %s/%s", s.Name, ph.Name)
 			}
 		}
-		Expect(perf.Validate(p, scenarios.All)).To(Succeed())
+		Expect(perf.Validate(p, performancev2.Scenarios)).To(Succeed())
 		Expect(perf.CheckEvidence(p)).To(Succeed())
 	})
 	It("captures the AWS SDK metrics its own metric reads", func() {

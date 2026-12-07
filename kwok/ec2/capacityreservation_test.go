@@ -80,6 +80,12 @@ var _ = Describe("Capacity reservations", func() {
 	})
 	AfterEach(func() { cancel() })
 
+	fleetErrors := func(code string) float64 {
+		GinkgoHelper()
+		m := &dto.Metric{}
+		Expect(FleetErrorsTotal.WithLabelValues(code).Write(m)).To(Succeed())
+		return m.GetCounter().GetValue()
+	}
 	launch := func(lt string, count int32) (*ec2.CreateFleetOutput, error) {
 		return client.CreateFleet(ctx, &ec2.CreateFleetInput{
 			Type: ec2types.FleetTypeInstant,
@@ -160,10 +166,12 @@ var _ = Describe("Capacity reservations", func() {
 		Expect(out.Errors[0].LaunchTemplateAndOverrides.Overrides.InstanceType).To(Equal(ec2types.InstanceType("m5.large")))
 		Expect(lo.FromPtr(out.Errors[0].LaunchTemplateAndOverrides.Overrides.AvailabilityZone)).To(Equal("test-zone-1a"))
 		Expect(available("cr-1")).To(Equal(int32(0)))
+		exceeded := fleetErrors("ReservationCapacityExceeded")
 		out, err = launch("lt-cr-1", 1)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(out.Instances).To(BeEmpty())
 		Expect(out.Errors).To(HaveLen(1))
+		Expect(fleetErrors("ReservationCapacityExceeded") - exceeded).To(Equal(1.0))
 	})
 	It("should never overfill a reservation under concurrent launches", func() {
 		var wg sync.WaitGroup

@@ -665,6 +665,9 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 			Lifecycle: lo.Ternary(instance.InstanceLifecycle == ec2types.InstanceLifecycleTypeSpot, ec2types.InstanceLifecycleSpot, ec2types.InstanceLifecycleOnDemand),
 		})
 	}
+	for _, e := range fleetErrors {
+		FleetErrorsTotal.WithLabelValues(lo.FromPtr(e.ErrorCode)).Inc()
+	}
 	return &ec2.CreateFleetOutput{
 		Errors:    fleetErrors,
 		FleetId:   lo.ToPtr(fmt.Sprintf("fleet-%s", randomdata.Alphanumeric(17))),

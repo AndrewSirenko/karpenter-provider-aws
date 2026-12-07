@@ -41,8 +41,16 @@ var MaxCallsPerSecond = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help:      "The most non-dry-run calls of an action answered by the KWOK fake in any one-second window.",
 }, []string{"action"})
 
+// FleetErrorsTotal counts the CreateFleet errors KWOK returns, such as ReservationCapacityExceeded for a full reservation.
+var FleetErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Namespace: "kwok",
+	Subsystem: "ec2",
+	Name:      "fleet_errors_total",
+	Help:      "CreateFleet errors returned by the KWOK fake, by error code.",
+}, []string{"code"})
+
 func init() {
-	crmetrics.Registry.MustRegister(CallsTotal, MaxCallsPerSecond)
+	crmetrics.Registry.MustRegister(CallsTotal, MaxCallsPerSecond, FleetErrorsTotal)
 }
 
 // callWindows tracks the recent calls per action for MaxCallsPerSecond.

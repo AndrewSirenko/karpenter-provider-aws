@@ -96,8 +96,8 @@ func AWS(c env.Clients) *perf.Provider {
 		},
 		// Real AWS consolidation can outlast the scenarios' 20m wait.
 		TimeoutScale: 1.5,
-		Metrics:      []perf.Metric{AWSAPICalls},
-		Capture:      []string{"aws_sdk_go_"},
+		Metrics:      append([]perf.Metric{AWSAPICalls}, ReservedMetrics...),
+		Capture:      []string{"aws_sdk_go_", "kwok_ec2_"},
 		ReproEnv:     []string{"CLUSTER_NAME", "KARPENTER_NAMESPACE"},
 		Levels:       Levels(),
 	}
@@ -128,6 +128,12 @@ func Levels() perf.Levels {
 		},
 		"nodepools/startup": {
 			perf.StartupSeconds.Experimental(16.2), perf.HeapMB.Experimental(116.7),
+		},
+		// No baselines yet: invariants only, where the right value follows from the design. Gates are strict, so the
+		// bounds sit just above 1 call per move and the default 10 calls per second.
+		"reserved/scaleOut": {},
+		"reserved/migrate": {
+			ModifyCallsPerMove.Experimental(1.01), ModifyMaxPerSecond.Experimental(10.5),
 		},
 		"topology/scaleOut": {
 			perf.PodReady.P95.Experimental(87), perf.PodReady.P99.Experimental(102), perf.PodReady.Max.Experimental(104),
