@@ -1524,31 +1524,6 @@ var _ = Describe("CloudProvider", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.CapacityReservationDrift))
 		})
-		It("should not drift nodeclaims covered by a capacity reservation past its end date that EC2 still reports active", func() {
-			nodeClass.Status.CapacityReservations = []v1.CapacityReservation{
-				{
-					AvailabilityZone:      "test-zone-1a",
-					ID:                    "cr-foo",
-					InstanceMatchCriteria: string(ec2types.InstanceMatchCriteriaTargeted),
-					InstanceType:          "m5.large",
-					OwnerID:               "012345678901",
-					EndTime:               lo.ToPtr(metav1.NewTime(awsEnv.Clock.Now().Add(-time.Minute))),
-					State:                 v1.CapacityReservationStateExpiring,
-					ReservationType:       v1.CapacityReservationTypeDefault,
-				},
-			}
-			out := awsEnv.EC2API.DescribeInstancesBehavior.Output.Clone()
-			out.Reservations[0].Instances[0].SpotInstanceRequestId = nil
-			out.Reservations[0].Instances[0].CapacityReservationId = lo.ToPtr("cr-foo")
-			out.Reservations[0].Instances[0].CapacityReservationSpecification = &ec2types.CapacityReservationSpecificationResponse{
-				CapacityReservationPreference: ec2types.CapacityReservationPreferenceCapacityReservationsOnly,
-			}
-			awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(out)
-			ExpectApplied(ctx, env.Client, nodeClass)
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(isDrifted).To(Equal(corecloudprovider.DriftReason("")))
-		})
 		It("should not drift when capacity reservation falls back to on-demand", func() {
 			// Reflect capacity reservation and in the instance
 			nodeClass.Status.CapacityReservations = []v1.CapacityReservation{

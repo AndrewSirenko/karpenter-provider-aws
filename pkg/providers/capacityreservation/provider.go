@@ -122,12 +122,12 @@ func (p *DefaultProvider) resolveCachedQueries(queries ...*Query) (reservations 
 	return reservations, remainingQueries
 }
 
-// filterReservations removes duplicate reservations and capacity blocks past their end date
+// filterReservations removes duplicate and expired reservations
 func (p *DefaultProvider) filterReservations(reservations []*ec2types.CapacityReservation) []*ec2types.CapacityReservation {
 	return lo.Filter(lo.UniqBy(reservations, func(r *ec2types.CapacityReservation) string {
 		return *r.CapacityReservationId
 	}), func(r *ec2types.CapacityReservation, _ int) bool {
-		if r.EndDate == nil || r.ReservationType != ec2types.CapacityReservationTypeCapacityBlock {
+		if r.EndDate == nil {
 			return true
 		}
 		return r.EndDate.After(p.clk.Now())

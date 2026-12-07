@@ -278,33 +278,9 @@ var _ = Describe("NodeClass Capacity Reservation Reconciler", func() {
 		Expect(nodeClass.Status.CapacityReservations[0].InstanceMatchCriteria).To(Equal("targeted"))
 		Expect(nodeClass.Status.CapacityReservations[0].OwnerID).To(Equal(selfOwnerID))
 	})
-	It("should keep a capacity reservation past its end date as expiring while EC2 reports it active", func() {
+	It("should exclude expired capacity reservations", func() {
 		out := awsEnv.EC2API.DescribeCapacityReservationsOutput.Clone()
 		targetReservationID := *out.CapacityReservations[0].CapacityReservationId
-		out.CapacityReservations[0].EndDate = lo.ToPtr(awsEnv.Clock.Now().Add(time.Hour))
-		awsEnv.EC2API.DescribeCapacityReservationsOutput.Set(out)
-
-		nodeClass.Spec.CapacityReservationSelectorTerms = append(nodeClass.Spec.CapacityReservationSelectorTerms, v1.CapacityReservationSelectorTerm{
-			ID: targetReservationID,
-		})
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, controller, nodeClass)
-		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		Expect(nodeClass.Status.CapacityReservations).To(HaveLen(1))
-		Expect(nodeClass.Status.CapacityReservations[0].State).To(Equal(v1.CapacityReservationStateActive))
-
-		awsEnv.Clock.Step(2 * time.Hour)
-		awsEnv.CapacityReservationCache.Flush()
-		ExpectObjectReconciled(ctx, env.Client, controller, nodeClass)
-		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		Expect(nodeClass.Status.CapacityReservations).To(HaveLen(1))
-		Expect(nodeClass.Status.CapacityReservations[0].ID).To(Equal(targetReservationID))
-		Expect(nodeClass.Status.CapacityReservations[0].State).To(Equal(v1.CapacityReservationStateExpiring))
-	})
-	It("should exclude capacity blocks past their end date", func() {
-		out := awsEnv.EC2API.DescribeCapacityReservationsOutput.Clone()
-		targetReservationID := *out.CapacityReservations[0].CapacityReservationId
-		out.CapacityReservations[0].ReservationType = ec2types.CapacityReservationTypeCapacityBlock
 		out.CapacityReservations[0].EndDate = lo.ToPtr(awsEnv.Clock.Now().Add(time.Hour))
 		awsEnv.EC2API.DescribeCapacityReservationsOutput.Set(out)
 

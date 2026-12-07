@@ -91,7 +91,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 			log.FromContext(ctx).WithValues("capacity-reservation-id", *ec2CR.CapacityReservationId).Error(err, "failed to parse capacity reservation")
 			return "", false
 		}
-		return cr.ID, cr.State == v1.CapacityReservationStateExpiring && cr.ReservationType == v1.CapacityReservationTypeCapacityBlock
+		return cr.ID, cr.State == v1.CapacityReservationStateExpiring
 	})...)
 	toDelete := lo.Filter(ncs, func(nc *karpv1.NodeClaim, _ int) bool {
 		id, ok := nc.Labels[cloudprovider.ReservationIDLabel]

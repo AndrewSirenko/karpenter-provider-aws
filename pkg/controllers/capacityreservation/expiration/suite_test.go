@@ -135,10 +135,6 @@ var _ = Describe("Capacity Reservation Expiration Controller", func() {
 				withEndTime(awsEnv.Clock.Now().Add(time.Minute*39)),
 				withInterruptible(true),
 			),
-			makeCapacityReservation(
-				"cr-default-past-end",
-				withEndTime(awsEnv.Clock.Now().Add(-time.Minute)),
-			),
 		}
 		awsEnv.EC2API.DescribeCapacityReservationsOutput.Set(&ec2.DescribeCapacityReservationsOutput{
 			CapacityReservations: crs,
@@ -158,7 +154,7 @@ var _ = Describe("Capacity Reservation Expiration Controller", func() {
 		}
 		ExpectSingletonReconciled(ctx, controller)
 		ncs = ExpectNodeClaims(ctx, env.Client)
-		Expect(ncs).To(HaveLen(3))
+		Expect(ncs).To(HaveLen(2))
 	})
 })
 
