@@ -229,14 +229,25 @@ func runReserved(r *perf.Run) {
 		g.Expect(left).To(BeZero(), "nodes still on-demand")
 	}).WithTimeout(time.Duration(float64(30*time.Minute) * lo.Ternary(r.Provider.TimeoutScale > 0, r.Provider.TimeoutScale, 1))).WithPolling(2 * time.Second).Should(Succeed())
 	fill := time.Since(start)
+	// Labels go first, so every node reads reserved before its Modify call. A move is done once the controller has seen
+	// EC2 cover it and cleared the NodeClaim's migration target.
+	Eventually(func(g Gomega) {
+		nodeClaims := &karpv1.NodeClaimList{}
+		g.Expect(c.List(ctx, nodeClaims, client.MatchingLabels{karpv1.NodePoolLabelKey: r.NodePool.Name})).To(Succeed())
+		g.Expect(lo.CountBy(nodeClaims.Items, func(nc karpv1.NodeClaim) bool {
+			_, ok := nc.Annotations[v1.AnnotationCapacityReservationMigrationTarget]
+			return ok
+		})).To(BeZero(), "moves not yet confirmed covered")
+	}).WithTimeout(10 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+	covered := time.Since(start)
 	flaps, replaced := watch()
 	rep := migrate.AwaitScaleOut(n, 5*time.Minute)
 	if rep == nil {
 		return
 	}
 	modify, moves := ModifyCalls.Value(rep), float64(rep.Counter(migrated, nil))
-	By(fmt.Sprintf("migrate: %d nodes moved, first after %s, all after %s; %v Modify calls, %v dry runs, max %v per second, %v DescribeInstances; flaps %d, replaced %d",
-		len(onDemand), first.Round(time.Second), fill.Round(time.Second), modify, ModifyDryRuns.Value(rep), ModifyMaxPerSecond.Value(rep), DescribeInstancesCalls.Value(rep), flaps, replaced))
+	By(fmt.Sprintf("migrate: %d nodes moved, first label after %s, all labeled after %s, all covered after %s; %v Modify calls, %v dry runs, max %v per second, %v DescribeInstances; flaps %d, replaced %d",
+		len(onDemand), first.Round(time.Second), fill.Round(time.Second), covered.Round(time.Second), modify, ModifyDryRuns.Value(rep), ModifyMaxPerSecond.Value(rep), DescribeInstancesCalls.Value(rep), flaps, replaced))
 	Expect(flaps).To(BeZero(), "nodes went reserved -> on-demand during the fill")
 	Expect(replaced).To(BeZero(), "nodes were replaced instead of moved")
 	Expect(moves).To(BeNumerically(">=", float64(len(onDemand))), "completed moves")
