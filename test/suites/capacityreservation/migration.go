@@ -223,6 +223,14 @@ func RegisterTests() bool {
 			Expect(Env.Client.Patch(Env.Context, d, client.StrategicMergeFrom(stored))).To(Succeed())
 			Env.EventuallyExpectKarpenterRestarted()
 		}
+		// eventsOn lists the events recorded on an object.
+		eventsOn := func(g Gomega, kind, name string) []corev1.Event {
+			events := &corev1.EventList{}
+			g.Expect(Env.Client.List(Env.Context, events)).To(Succeed())
+			return lo.Filter(events.Items, func(e corev1.Event, _ int) bool {
+				return e.InvolvedObject.Kind == kind && e.InvolvedObject.Name == name
+			})
+		}
 		// migrationMetric sums a capacity reservation migration metric over the series that match the labels.
 		migrationMetric := func(name string, labels map[string]string) float64 {
 			GinkgoHelper()
@@ -251,6 +259,28 @@ func RegisterTests() bool {
 			// The same shape EC2 reports for a reserved launch, so older releases still see the node as reserved.
 			Expect(instance.CapacityReservationSpecification.CapacityReservationPreference).To(Equal(ec2types.CapacityReservationPreferenceCapacityReservationsOnly))
 			Expect(lo.FromPtr(instance.CapacityReservationSpecification.CapacityReservationTarget.CapacityReservationId)).To(Equal(cr.ID))
+			nodeClaim := nodeClaimFor(node)
+			Eventually(func(g Gomega) {
+				reasons := lo.FilterMap(eventsOn(g, "NodeClaim", nodeClaim.Name), func(e corev1.Event, _ int) (string, bool) {
+					return e.Reason, e.Type == corev1.EventTypeNormal && strings.Contains(e.Message, cr.ID)
+				})
+				g.Expect(reasons).To(ContainElements("CapacityReservationMigrationStarted", "CapacityReservationMigrationCompleted"))
+			}).WithTimeout(time.Minute).Should(Succeed())
+			out, err := Env.EC2API.DescribeCapacityReservations(Env.Context, &ec2.DescribeCapacityReservationsInput{CapacityReservationIds: []string{cr.ID}})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(lo.FromPtr(out.CapacityReservations[0].AvailableInstanceCount)).To(BeZero())
+		})
+		It("should relabel a migrated node on-demand and keep it running when its reservation is canceled and nothing else fits", Label("cancel-demote"), func() {
+			node, pod, cr := moveInPlace()
+			nodeClaim := nodeClaimFor(node)
+			_, err := Env.EC2API.CancelCapacityReservation(Env.Context, &ec2.CancelCapacityReservationInput{CapacityReservationId: lo.ToPtr(cr.ID)})
+			Expect(err).ToNot(HaveOccurred())
+			Eventually(func(g Gomega) {
+				n := stopIfReplaced(node, nodeClaim)
+				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
+				g.Expect(n.Labels).ToNot(HaveKey(v1.LabelCapacityReservationID))
+			}).WithTimeout(5 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+			expectSameNodeAndPod(node, pod)
 		})
 		It("should move a node into a new reservation after its reservation is canceled", func() {
 			cr := createReservation()
@@ -529,13 +559,11 @@ func RegisterTests() bool {
 			time.Sleep(time.Until(removed.Add(150 * time.Second)))
 			selectReservation(cr.ID)
 			Eventually(func(g Gomega) {
-				events := &corev1.EventList{}
-				g.Expect(Env.Client.List(Env.Context, events)).To(Succeed())
-				warned := lo.FilterMap(events.Items, func(e corev1.Event, _ int) (string, bool) {
-					return e.InvolvedObject.Kind + "/" + e.InvolvedObject.Name, e.Type == corev1.EventTypeWarning &&
-						e.Reason == "CapacityReservationMigrationUnauthorized" && e.Message == message
-				})
-				g.Expect(warned).To(ContainElements("EC2NodeClass/"+NodeClass.Name, "NodeClaim/"+nodeClaim.Name))
+				for kind, name := range map[string]string{"EC2NodeClass": NodeClass.Name, "NodeClaim": nodeClaim.Name} {
+					g.Expect(lo.ContainsBy(eventsOn(g, kind, name), func(e corev1.Event) bool {
+						return e.Type == corev1.EventTypeWarning && e.Reason == "CapacityReservationMigrationUnauthorized" && e.Message == message
+					})).To(BeTrue(), fmt.Sprintf("no unauthorized warning on %s %s", kind, name))
+				}
 			}).WithTimeout(migrationTimeout).WithPolling(10 * time.Second).Should(Succeed())
 			consistentlyNotMoved(node, 3*time.Minute)
 
