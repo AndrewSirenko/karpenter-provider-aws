@@ -71,6 +71,10 @@ func main() {
 		<-op.Elected()
 		op.EC2API.ReadBackup(ctx)
 	})
+	wg.Go(func() {
+		<-op.Elected()
+		op.EC2API.StartCapacityReservationSyncThread(ctx)
+	})
 
 	op.
 		WithControllers(ctx, corecontrollers.NewControllers(

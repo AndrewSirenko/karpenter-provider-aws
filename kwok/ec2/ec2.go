@@ -72,6 +72,10 @@ type Client struct {
 
 	launchTemplates        sync.Map
 	launchTemplateNameToID sync.Map
+
+	// reservationMu guards capacityReservations and every change to which reservation covers an instance.
+	reservationMu        sync.Mutex
+	capacityReservations map[string]CapacityReservation
 }
 
 func NewClient(region, namespace string, ec2Client *ec2.Client, rateLimiterProvider RateLimiterProvider, strategy strategy.Strategy, kubeClient client.Client, clk clock.Clock) *Client {
@@ -297,6 +301,7 @@ func removeNullFields(bytes []byte) []byte {
 //nolint:gocyclo
 func (c *Client) DescribeLaunchTemplates(_ context.Context, input *ec2.DescribeLaunchTemplatesInput, _ ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
 	<-c.readBackupCompleted
+	c.count("DescribeLaunchTemplates", input.DryRun)
 	if !c.rateLimiterProvider.DescribeLaunchTemplates().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -384,6 +389,7 @@ func mergeTags(existing, tags []ec2types.Tag) []ec2types.Tag {
 //nolint:gocyclo
 func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _ ...func(*ec2.Options)) (*ec2.CreateFleetOutput, error) {
 	<-c.readBackupCompleted
+	c.count("CreateFleet", input.DryRun)
 	if !c.rateLimiterProvider.CreateFleet().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -432,9 +438,27 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 		return nil, fmt.Errorf("at least one launch template override is required")
 	}
 
+	// Reserved launches count against their reservation, so launches and moves can't overfill it.
+	c.reservationMu.Lock()
+	defer c.reservationMu.Unlock()
+	used := c.usedLocked()
+	var fleetErrors []ec2types.CreateFleetError
 	var fleetInstances []ec2types.CreateFleetInstance
 	for range lo.FromPtr(input.TargetCapacitySpecification.TotalTargetCapacity) {
-		selected := lo.MinBy(ltOverrides, func(selectedA, selectedB ltOverride) bool {
+		launchable := lo.Filter(ltOverrides, func(o ltOverride, _ int) bool {
+			code := c.reservationErrorLocked(o.lt.B, o.override, used)
+			if code != "" && !lo.ContainsBy(fleetErrors, func(e ec2types.CreateFleetError) bool {
+				return lo.FromPtr(e.ErrorCode) == code && e.LaunchTemplateAndOverrides.Overrides.InstanceType == o.override.InstanceType &&
+					lo.FromPtr(e.LaunchTemplateAndOverrides.Overrides.SubnetId) == lo.FromPtr(o.override.SubnetId)
+			}) {
+				fleetErrors = append(fleetErrors, c.fleetError(o.lt.A, o.override, code))
+			}
+			return code == ""
+		})
+		if len(launchable) == 0 {
+			break
+		}
+		selected := lo.MinBy(launchable, func(selectedA, selectedB ltOverride) bool {
 			a, b := selectedA.override, selectedB.override
 			var capacityType string
 			switch input.TargetCapacitySpecification.DefaultTargetCapacityType {
@@ -496,10 +520,9 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 					},
 				}
 			}),
-			BootMode: ec2types.BootModeValuesUefi,
-			// Don't support ODCR yet
+			BootMode:                                ec2types.BootModeValuesUefi,
 			CapacityReservationId:                   nil,
-			CapacityReservationSpecification:        nil,
+			CapacityReservationSpecification:        capacityReservationSpecification(lt.B.CapacityReservationSpecification),
 			ClientToken:                             nil,
 			CpuOptions:                              nil,
 			CurrentInstanceBootMode:                 ec2types.InstanceBootModeValuesUefi,
@@ -554,7 +577,7 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 				Tenancy:              "",
 			},
 			Platform:        "",
-			PlatformDetails: nil,
+			PlatformDetails: lo.ToPtr(defaultCapacityReservationPlatform),
 			// TODO: We may eventually need to fill-in this private DNS name
 			PrivateDnsName:        nil,
 			PrivateDnsNameOptions: nil,
@@ -593,6 +616,10 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 			UsageOperationUpdateTime: nil,
 			VirtualizationType:       ec2types.VirtualizationTypeHvm,
 			VpcId:                    subnet.VpcId,
+		}
+		if id := targetOf(instance); id != "" {
+			instance.CapacityReservationId = lo.ToPtr(id)
+			used[id]++
 		}
 		c.instances.Store(lo.FromPtr(instance.InstanceId), instance)
 		launchCtx, cancel := context.WithCancel(ctx)
@@ -637,8 +664,7 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 		})
 	}
 	return &ec2.CreateFleetOutput{
-		// TODO: We can eventually send back ICE errors through this section
-		Errors:    nil,
+		Errors:    fleetErrors,
 		FleetId:   lo.ToPtr(fmt.Sprintf("fleet-%s", randomdata.Alphanumeric(17))),
 		Instances: fleetInstances,
 	}, nil
@@ -646,6 +672,7 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 
 func (c *Client) TerminateInstances(_ context.Context, input *ec2.TerminateInstancesInput, _ ...func(*ec2.Options)) (*ec2.TerminateInstancesOutput, error) {
 	<-c.readBackupCompleted
+	c.count("TerminateInstances", input.DryRun)
 	if !c.rateLimiterProvider.TerminateInstances().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -685,6 +712,7 @@ func (c *Client) TerminateInstances(_ context.Context, input *ec2.TerminateInsta
 
 func (c *Client) DescribeInstances(_ context.Context, input *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	<-c.readBackupCompleted
+	c.count("DescribeInstances", input.DryRun)
 	if !c.rateLimiterProvider.DescribeInstances().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -735,14 +763,19 @@ func (c *Client) DescribeInstances(_ context.Context, input *ec2.DescribeInstanc
 }
 
 // ModifyInstanceCapacityReservationAttributes is overridden so kwok never calls real EC2; coverage is immediate.
+// ModifyInstanceCapacityReservationAttributes is overridden so kwok never calls real EC2. A target with room covers the
+// instance at once; a full one is accepted and covers it once a slot frees, as EC2 does.
 func (c *Client) ModifyInstanceCapacityReservationAttributes(_ context.Context, input *ec2.ModifyInstanceCapacityReservationAttributesInput, _ ...func(*ec2.Options)) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
 	<-c.readBackupCompleted
+	c.count("ModifyInstanceCapacityReservationAttributes", input.DryRun)
 	if lo.FromPtr(input.DryRun) {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.DryRunOperationErrorCode,
 			Message: "Request would have succeeded, but DryRun flag is set",
 		}
 	}
+	c.reservationMu.Lock()
+	defer c.reservationMu.Unlock()
 	id := lo.FromPtr(input.InstanceId)
 	raw, ok := c.instances.Load(id)
 	if !ok {
@@ -756,10 +789,21 @@ func (c *Client) ModifyInstanceCapacityReservationAttributes(_ context.Context, 
 	if spec == nil || spec.CapacityReservationTarget == nil || spec.CapacityReservationTarget.CapacityReservationId == nil {
 		return nil, &smithy.GenericAPIError{Code: "InvalidParameterCombination", Message: "a capacity reservation target is required"}
 	}
-	instance.CapacityReservationId = spec.CapacityReservationTarget.CapacityReservationId
+	target := lo.FromPtr(spec.CapacityReservationTarget.CapacityReservationId)
+	if r, ok := c.capacityReservations[target]; !ok || !r.active() {
+		return nil, &smithy.GenericAPIError{Code: "InvalidCapacityReservationId.NotFound", Message: fmt.Sprintf("The capacity reservation ID '%s' does not exist", target)}
+	} else if !fits(r, instance) {
+		return nil, &smithy.GenericAPIError{Code: "InvalidParameterCombination", Message: "the instance doesn't match the capacity reservation's attributes"}
+	}
 	instance.CapacityReservationSpecification = &ec2types.CapacityReservationSpecificationResponse{
 		CapacityReservationPreference: spec.CapacityReservationPreference,
-		CapacityReservationTarget:     &ec2types.CapacityReservationTargetResponse{CapacityReservationId: spec.CapacityReservationTarget.CapacityReservationId},
+		CapacityReservationTarget:     &ec2types.CapacityReservationTargetResponse{CapacityReservationId: lo.ToPtr(target)},
+	}
+	if lo.FromPtr(instance.CapacityReservationId) != target {
+		instance.CapacityReservationId = nil
+		if used := c.usedLocked(); c.reserveLocked(target, instance, used) == "" {
+			instance.CapacityReservationId = lo.ToPtr(target)
+		}
 	}
 	c.instances.Store(id, instance)
 	return &ec2.ModifyInstanceCapacityReservationAttributesOutput{Return: lo.ToPtr(true)}, nil
@@ -767,6 +811,7 @@ func (c *Client) ModifyInstanceCapacityReservationAttributes(_ context.Context, 
 
 func (c *Client) RunInstances(_ context.Context, input *ec2.RunInstancesInput, _ ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
 	<-c.readBackupCompleted
+	c.count("RunInstances", input.DryRun)
 	if !c.rateLimiterProvider.RunInstances().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -788,6 +833,7 @@ func (c *Client) RunInstances(_ context.Context, input *ec2.RunInstancesInput, _
 //nolint:gocyclo
 func (c *Client) CreateTags(_ context.Context, input *ec2.CreateTagsInput, _ ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
 	<-c.readBackupCompleted
+	c.count("CreateTags", input.DryRun)
 	if !c.rateLimiterProvider.CreateTags().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -831,6 +877,7 @@ func (c *Client) CreateTags(_ context.Context, input *ec2.CreateTagsInput, _ ...
 
 func (c *Client) CreateLaunchTemplate(_ context.Context, input *ec2.CreateLaunchTemplateInput, _ ...func(*ec2.Options)) (*ec2.CreateLaunchTemplateOutput, error) {
 	<-c.readBackupCompleted
+	c.count("CreateLaunchTemplate", input.DryRun)
 	if !c.rateLimiterProvider.CreateLaunchTemplate().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
@@ -871,6 +918,7 @@ func (c *Client) CreateLaunchTemplate(_ context.Context, input *ec2.CreateLaunch
 
 func (c *Client) DeleteLaunchTemplate(_ context.Context, input *ec2.DeleteLaunchTemplateInput, _ ...func(*ec2.Options)) (*ec2.DeleteLaunchTemplateOutput, error) {
 	<-c.readBackupCompleted
+	c.count("DeleteLaunchTemplate", input.DryRun)
 	if !c.rateLimiterProvider.DeleteLaunchTemplate().TryAccept() {
 		return nil, &smithy.GenericAPIError{
 			Code:    errors.RateLimitingErrorCode,
