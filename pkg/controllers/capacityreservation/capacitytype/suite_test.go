@@ -144,10 +144,10 @@ func (c patchForbidden) Patch(ctx context.Context, obj client.Object, patch clie
 	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
-// modifySpy records whether the instance's Node carried the migration taint while Modify ran.
+// modifySpy records whether the instance's Node was already labeled reserved in the target while Modify ran.
 type modifySpy struct {
 	instance.Provider
-	taintedDuringCall []bool
+	labeledDuringCall []bool
 	before            func(id string)
 }
 
@@ -155,7 +155,7 @@ func (m *modifySpy) ModifyCapacityReservationTarget(ctx context.Context, id, res
 	nodes := &corev1.NodeList{}
 	Expect(env.Client.List(ctx, nodes)).To(Succeed())
 	node, ok := lo.Find(nodes.Items, func(n corev1.Node) bool { return strings.HasSuffix(n.Spec.ProviderID, "/"+id) })
-	m.taintedDuringCall = append(m.taintedDuringCall, ok && lo.ContainsBy(node.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&capacitytype.MigrationTaint) }))
+	m.labeledDuringCall = append(m.labeledDuringCall, ok && node.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved && node.Labels[corecloudprovider.ReservationIDLabel] == reservationID)
 	if m.before != nil {
 		m.before(id)
 	}
@@ -338,5 +338,8 @@ func expectReserved(nc *karpv1.NodeClaim, node *corev1.Node, id string) {
 
 func expectUntainted(node *corev1.Node) {
 	GinkgoHelper()
-	Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(capacitytype.MigrationTaint))
+	Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(HaveField("Key", migrationTaintKey)))
 }
+
+// migrationTaintKey is the taint earlier prototypes put on a node during a move; label-first moves never add it.
+const migrationTaintKey = "karpenter.k8s.aws/capacity-reservation-migration"

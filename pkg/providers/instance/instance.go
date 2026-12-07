@@ -94,6 +94,8 @@ type Provider interface {
 	Reboot(context.Context, string, string) error
 	// ModifyCapacityReservationTarget re-targets a running instance at a capacity reservation in place.
 	ModifyCapacityReservationTarget(context.Context, string, string) error
+	// CheckModifyCapacityReservationTarget sends the same Modify as a dry run, so it returns nil only if the call is authorized.
+	CheckModifyCapacityReservationTarget(context.Context, string, string) error
 	CreateTags(context.Context, string, map[string]string) error
 }
 
@@ -362,6 +364,14 @@ func (p *DefaultProvider) Reboot(ctx context.Context, id string, operationID str
 // the same shape EC2 reports for instances Karpenter launches into a reservation. Releases that predate migration only
 // classify that shape as reserved, so sending it keeps a rollback from demoting migrated nodes.
 func (p *DefaultProvider) ModifyCapacityReservationTarget(ctx context.Context, id string, capacityReservationID string) error {
+	return p.modifyCapacityReservationTarget(ctx, id, capacityReservationID, false)
+}
+
+func (p *DefaultProvider) CheckModifyCapacityReservationTarget(ctx context.Context, id string, capacityReservationID string) error {
+	return awserrors.IgnoreDryRunError(p.modifyCapacityReservationTarget(ctx, id, capacityReservationID, true))
+}
+
+func (p *DefaultProvider) modifyCapacityReservationTarget(ctx context.Context, id string, capacityReservationID string, dryRun bool) error {
 	out, err := p.Get(ctx, id)
 	if err != nil {
 		if cloudprovider.IsNodeClaimNotFoundError(err) {
@@ -378,7 +388,11 @@ func (p *DefaultProvider) ModifyCapacityReservationTarget(ctx context.Context, i
 			CapacityReservationPreference: ec2types.CapacityReservationPreferenceCapacityReservationsOnly,
 			CapacityReservationTarget:     &ec2types.CapacityReservationTarget{CapacityReservationId: lo.ToPtr(capacityReservationID)},
 		},
+		DryRun: lo.ToPtr(dryRun),
 	}); err != nil {
+		if awserrors.IsDryRunError(err) {
+			return err
+		}
 		// Only a missing instance means the NodeClaim is gone; a missing reservation is a client error.
 		if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok && apiErr.ErrorCode() == "InvalidInstanceID.NotFound" {
 			return cloudprovider.NewNodeClaimNotFoundError(fmt.Errorf("modifying instance capacity reservation attributes, %w", err))

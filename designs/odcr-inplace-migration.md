@@ -33,8 +33,7 @@ The only remedy was consolidation (terminate and relaunch). do-not-disrupt, long
 One singleton controller, `capacityreservation.capacitytype`, owns all reservation state for registered NodeClaims and their Nodes. After launch it is the only writer of:
 - `karpenter.sh/capacity-type`;
 - the reservation labels (`karpenter.k8s.aws/capacity-reservation-id`, `-type`, `-interruptible`);
-- the migration annotations;
-- the migration taint.
+- the migration annotations.
 
 It runs every 1m (5s after a pass whose move EC2 hadn't covered yet). Each pass works from one NodeClaim list and one DescribeInstances snapshot, and decides one action per NodeClaim:
 
@@ -42,33 +41,36 @@ It runs every 1m (5s after a pass whose move EC2 hadn't covered yet). Each pass 
 |---|---|---|
 | Covered by its own target (reserved shape) | reserved in that ODCR | none |
 | Covered by its own target | on-demand, or another ID | relabel reserved if the EC2NodeClass selects the ODCR and neither the NodePool nor a pod rejects the labels; else keep on-demand (`NotRelabeled` event for our own moves) |
-| Not covered | reserved | re-target at another selected ODCR that fits and relabel in the same pass; if no ODCR fits or EC2 hasn't covered it by the poll, demote to on-demand |
-| Not covered, our move pending | on-demand | hold the slot; `Stalled` after 30m |
+| Not covered | reserved | re-target at another selected ODCR that fits, relabeled in it before the call; if no ODCR fits, demote to on-demand |
+| Not covered, our move pending | reserved in the target | keep the labels and hold the slot for up to the 5m visibility grace, then demote and keep holding; `Stalled` after 30m |
 | Preference `none`, or a dead target | on-demand | migrate if eligible and a slot is free |
 | Spot, open, Capacity Block, interruptible | any | none |
 
-The ReservedCapacityMigration gate wraps only the Modify branches. With the gate off, the controller still demotes, relabels nodes EC2 covers, and removes leftover migration annotations and taints, so a gate flip or a rollback mid-move heals on its own.
+The ReservedCapacityMigration gate wraps only the Modify branches. With the gate off, the controller still demotes, relabels nodes EC2 covers, and removes leftover migration annotations, so a gate flip or a rollback mid-move heals on its own.
 
 ```mermaid
 flowchart TD
-  A[Pass: list NodeClaims, one DescribeInstances, remove stale taints] --> B{EC2 covers the instance<br/>by its own target?}
+  A[Pass: list NodeClaims, one DescribeInstances] --> B{EC2 covers the instance<br/>by its own target?}
   B -- yes --> C{ODCR selected, NodePool and pods<br/>allow reserved?}
   C -- yes --> D[relabel reserved, clear annotations]
   C -- no --> E[keep on-demand; NotRelabeled for our moves]
   B -- no --> F{move pending?}
-  F -- yes --> G[hold slot; demote if labeled reserved]
+  F -- yes --> G[hold slot; keep reserved labels up to 5m, then demote]
   F -- no --> H{gate on, not paused,<br/>eligible, compatible ODCR?}
   H -- no --> I[demote if labeled reserved]
   H -- yes --> J[candidate]
   J --> K{free slot after holds?<br/>pods and NodePool allow it?}
   K -- no --> I
-  K -- yes, at most 10 per pass --> L[annotate target + requested-at]
-  L --> M[taint NoSchedule, re-check pods]
-  M --> N[Modify: capacity-reservations-only + target]
-  N --> O[untaint]
-  O --> P[wait ~3s, DescribeInstances by ID]
+  K -- yes, within the per-minute budget --> R{Modify dry run authorized?<br/>cached 5m}
+  R -- no --> S[pause 10m, Unauthorized event, no label change]
+  R -- yes --> L[annotate target + requested-at]
+  L --> M[relabel reserved in the target, re-check pods]
+  M -- a pod rejects it --> T[revert labels and annotation]
+  M -- ok --> N[Modify: capacity-reservations-only + target]
+  N -- definite failure --> T
+  N -- ok or ambiguous --> P[wait ~3s, DescribeInstances by ID]
   P -- covered --> D
-  P -- not yet --> Q[keep annotation + hold, requeue 5s;<br/>demote if labeled reserved]
+  P -- not yet --> Q[keep labels, annotation + hold, requeue 5s]
 ```
 
 ```mermaid
@@ -89,9 +91,11 @@ sequenceDiagram
 ## Design Details
 
 - **One snapshot, one writer.** Demotion, relabeling and migration used to be two loops with two DescribeInstances snapshots. A label written by one could be undone by the other's older snapshot, which needed a NodeClaims-before-instances ordering. With one writer there's nothing to order against.
-- **Taint.** `karpenter.k8s.aws/capacity-reservation-migration:NoSchedule` is added right before the post-taint pod re-check and removed as soon as Modify returns, success or failure. A pending or queued move never keeps it. Any copy found at the start of a pass is stale and removed, whatever the gate.
+- **Labels first, no taint.** A move relabels the Nodes and NodeClaim reserved in the target before the Modify call, so the scheduler keeps pods that reject the reservation (for example, ones requiring `on-demand`) off the node from that moment. Pods that landed between the eligibility check and the relabel are re-checked; if one rejects the target, the labels and annotation are reverted and no call is made. A definite Modify failure reverts the labels. A success or an ambiguous failure keeps them while EC2 catches up, for at most the 5m visibility grace; after that the node is demoted until EC2 covers it.
+- **Permission check.** Before the first relabel, and again after 5m, the controller sends the same Modify with `DryRun`. `UnauthorizedOperation` pauses migration before any label changes. Dry runs aren't counted against the per-minute Modify budget; there's at most one per 5m while authorized.
+- **Edge case: pods that require `reserved`.** While a node is labeled reserved before EC2 covers it, a pending pod that requires `reserved` (or the reservation ID) can schedule onto it. If the Modify then fails, or EC2 doesn't cover the node within the grace, the labels revert and that pod keeps running on an on-demand node. Nothing evicts it. Flapping in this window is tracked separately.
 - **Same-pass coverage.** After its Modify calls, a pass waits `CoveragePollDelay` (3s; EC2 covers in about 2s), reads the moved instances by ID through the batched DescribeInstances, and relabels the covered ones, re-checking pods first. An uncovered move requeues the controller after 5s.
-- **Orphans.** A node still labeled reserved whose ODCR is gone is re-targeted before it is demoted. If the new ODCR covers it by the poll, the labels go reserved to reserved and a reserved-only NodePool never sees on-demand. Otherwise it is demoted in the same pass, so a node is never labeled reserved while uncovered for more than one pass.
+- **Orphans.** A node still labeled reserved whose ODCR is gone is re-targeted before it is demoted, and relabeled in the new ODCR before the call, so the labels go reserved to reserved and a reserved-only NodePool never sees on-demand. If the call fails or no ODCR fits, it is demoted in the same pass.
 - **State.** Two annotations, `karpenter.k8s.aws/capacity-reservation-migration-target` and `-requested-at`, record only this controller's own in-flight move. They make it restart-safe. EC2's view of the instance is the source of truth; any disagreement outside the 5m visibility grace clears the annotation.
 - **No double-booking.** The controller's pending moves, and any uncovered instance whose live target will cover it once a slot frees, hold slots in the reservation cache, so neither the provisioner nor another move takes them. Covered moves are held until the next EC2 sync includes them. Unlaunched reserved NodeClaims don't hold slots (decision 4).
 - **Selection.** Only ODCRs in the EC2NodeClass status count; no selector terms means no ODCRs. Candidates must match type, zone, platform and tenancy, be the default type, not in a placement group or on an Outpost, and have at least 1h left. Capacity is checked before any pod work. Orphans go first, then the oldest node. The ODCR that lasts longest wins, then the one with most free slots, then the lowest ID.
@@ -108,8 +112,8 @@ sequenceDiagram
 | Cost | Idle ODCR slots are absorbed by running on-demand nodes, raising ODCR utilization and cutting on-demand spend. |
 | Capacity | Existing nodes and new launches compete for free slots; first come, first served. |
 | One-way | A migrated instance stays pinned to its ODCR until replaced. If that ODCR ends, the node moves to another selected ODCR, or is labeled on-demand. |
-| Labels | `capacity-type` flips `on-demand` to `reserved` on a running node, usually in the pass that moved it, a few seconds after the Modify call. |
-| Taint | A NoSchedule taint for the length of the Modify call (well under a second), never while a move waits for a slot. |
+| Labels | `capacity-type` flips `on-demand` to `reserved` on a running node just before the Modify call; EC2 usually covers it about 2s later. It flips back only if the call fails or EC2 doesn't cover the node within 5m. |
+| Taint | None. |
 | Observability | Metrics `karpenter_capacity_reservation_migration_{attempts_total{case,result}, completed_total{case}, pending, stalled, ineligible{reason}, coverage_duration_seconds}`. `coverage_duration_seconds` runs from the first pass where a free compatible slot was usable by the node to the pass that saw it covered; moves Karpenter didn't make, or made before a restart, count as `completed_total{case="adopted"}` and aren't observed. NodeClaim events `CapacityReservationMigration{Started,Completed,Failed,Stalled,NotRelabeled,Unauthorized}`; `Unauthorized` is also on the EC2NodeClass. |
 
 ## Compatibility with Existing Functionality
@@ -125,7 +129,7 @@ sequenceDiagram
 
 ## Testing
 
-Unit tests (`pkg/controllers/capacityreservation/capacitytype`) cover the eligibility matrix, ODCR selection, crash and lag recovery, error classification, cache holds, the taint lifecycle, same-pass relabel, orphan re-target, gate-off cleanup, per-node errors, the IAM pause, and the latency metric. A seeded fuzz spec interleaves reconciles, EC2 coverage, ODCR create, cancel and expiry, pods that require on-demand, NodeClaim deletion, reserved and on-demand launches, Modify 5xx and timeouts (applied or not), and controller restarts. After every step it checks that nothing is deleted, no taint survives a pass, no ODCR is promised to more instances than it has slots, every Modify sends `capacity-reservations-only` and a selected target, and every reserved label matches EC2 coverage. `CAPACITYTYPE_FUZZ_SEEDS=N` adds N random seeds.
+Unit tests (`pkg/controllers/capacityreservation/capacitytype`) cover the eligibility matrix, ODCR selection, crash and lag recovery, error classification, cache holds, label-first relabel and revert, the Modify dry run, same-pass relabel, orphan re-target, gate-off cleanup, per-node errors, the IAM pause, and the latency metric. A seeded fuzz spec interleaves reconciles, EC2 coverage, ODCR create, cancel and expiry, pods that require on-demand, NodeClaim deletion, reserved and on-demand launches, Modify 5xx and timeouts (applied or not), and controller restarts. After every step it checks that nothing is deleted, no migration taint appears, no ODCR is promised to more instances than it has slots, every Modify sends `capacity-reservations-only` and a selected target, and every reserved label matches EC2 coverage or a move to it pending for less than 5m. `CAPACITYTYPE_FUZZ_SEEDS=N` adds N random seeds.
 
 Live tests ran on EKS 1.34 with real ODCRs before the merge into one controller (re-run pending):
 
@@ -152,7 +156,6 @@ Native ODCR support (`ReservedCapacity`, Beta) graduates to GA only once in-plac
 - **Queued and dead-target instances:** can EC2 move a running instance whose target is queued or dead back to `none`? Until then a queued move waits in line for the next freed slot.
 - **API budget:** the 10-calls-per-pass cap is a constant. A configurable rate and an account-level budget for many clusters per account are ORR items.
 - **Nodes launched `open`:** they can't migrate. Replace them over time, or get EC2 support.
-- **Taint as ephemeral in core:** the taint now lasts well under a second, so this may not be needed.
 
 ## Alternatives
 

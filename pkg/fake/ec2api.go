@@ -75,6 +75,8 @@ type EC2Behavior struct {
 	NextError                            AtomicError
 
 	ModifyInstanceCapacityReservationAttributesBehavior MockedFunction[ec2.ModifyInstanceCapacityReservationAttributesInput, ec2.ModifyInstanceCapacityReservationAttributesOutput]
+	// ModifyInstanceCapacityReservationAttributesDryRunBehavior records dry runs apart from real calls.
+	ModifyInstanceCapacityReservationAttributesDryRunBehavior MockedFunction[ec2.ModifyInstanceCapacityReservationAttributesInput, ec2.ModifyInstanceCapacityReservationAttributesOutput]
 	// ModifyInstanceCapacityReservationCoverage makes the fake Modify also set CapacityReservationId (no coverage lag).
 	ModifyInstanceCapacityReservationCoverage stdatomic.Bool
 	// ModifyInstanceCapacityReservationCoverageFunc, if set, decides per call whether the fake Modify covers the instance.
@@ -113,6 +115,7 @@ func (e *EC2API) Reset() {
 	e.TerminateInstancesBehavior.Reset()
 	e.RebootInstancesBehavior.Reset()
 	e.ModifyInstanceCapacityReservationAttributesBehavior.Reset()
+	e.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Reset()
 	e.ModifyInstanceCapacityReservationCoverage.Store(false)
 	e.ModifyInstanceCapacityReservationCoverageFunc.Store(nil)
 	e.DescribeInstancesBehavior.Reset()
@@ -291,6 +294,11 @@ func (e *EC2API) RebootInstances(_ context.Context, input *ec2.RebootInstancesIn
 }
 
 func (e *EC2API) ModifyInstanceCapacityReservationAttributes(_ context.Context, input *ec2.ModifyInstanceCapacityReservationAttributesInput, _ ...func(*ec2.Options)) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
+	if lo.FromPtr(input.DryRun) {
+		return e.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Invoke(input, func(*ec2.ModifyInstanceCapacityReservationAttributesInput) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
+			return nil, &smithy.GenericAPIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set"}
+		})
+	}
 	return e.ModifyInstanceCapacityReservationAttributesBehavior.Invoke(input, func(input *ec2.ModifyInstanceCapacityReservationAttributesInput) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
 		raw, ok := e.Instances.Load(lo.FromPtr(input.InstanceId))
 		if !ok {

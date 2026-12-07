@@ -21,6 +21,7 @@ import (
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -44,6 +45,7 @@ type labelRecorder struct {
 	client.Client
 	mu     sync.Mutex
 	labels []string
+	after  func(client.Object)
 }
 
 func (r *labelRecorder) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -55,6 +57,9 @@ func (r *labelRecorder) Patch(ctx context.Context, obj client.Object, patch clie
 		r.mu.Lock()
 		r.labels = append(r.labels, obj.GetLabels()[karpv1.CapacityTypeLabelKey])
 		r.mu.Unlock()
+	}
+	if r.after != nil {
+		r.after(obj)
 	}
 	return nil
 }
@@ -95,7 +100,7 @@ var _ = Describe("Unified reservation state", func() {
 			result, err := controller.Reconcile(ctx)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result.RequeueAfter).To(BeNumerically("<", 10*time.Second))
-			expectOnDemand(nc, node)
+			expectReserved(nc, node, "cr-1")
 			expectUntainted(node)
 			cover(id)
 			result, err = controller.Reconcile(ctx)
@@ -134,13 +139,13 @@ var _ = Describe("Unified reservation state", func() {
 			Expect(reason).To(BeEmpty())
 			ExpectMetricCounterValue(capacitytype.MigrationCompletedTotal, 1, map[string]string{"case": "orphaned"})
 		})
-		It("should demote an orphaned reserved node in the same pass when its re-target isn't covered yet, then relabel it", func() {
+		It("should relabel an orphaned reserved node at its new reservation before the call, and keep it while EC2 covers it", func() {
 			cr2 := reservation("cr-2", 1)
 			nc, node, id := makeNode(targeted("cr-1", false), labeledReserved("cr-1"))
 			setReservations([]ec2types.CapacityReservation{cr2}, cr2)
 			ExpectSingletonReconciled(ctx, controller)
 			Expect(modifyCalls()).To(Equal(1))
-			expectOnDemand(nc, node)
+			expectReserved(nc, node, "cr-2")
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-2"))
 			cover(id)
 			ExpectSingletonReconciled(ctx, controller)
@@ -156,11 +161,11 @@ var _ = Describe("Unified reservation state", func() {
 		})
 	})
 
-	Context("Taint lifecycle", func() {
-		It("BB1 should not leave the migration taint on a node whose move is queued behind a full reservation", func() {
+	Context("Failed and queued moves", func() {
+		It("BB1 should not leave a node labeled reserved while its move is queued behind a full reservation", func() {
 			cr := reservation("cr-1", 1)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			_, node, _ := makeNode()
+			nc, node, _ := makeNode()
 			ExpectSingletonReconciled(ctx, controller)
 			Expect(modifyCalls()).To(Equal(1))
 			// EC2 accepted the target but another launch took the slot, so the instance stays uncovered (queued).
@@ -169,21 +174,40 @@ var _ = Describe("Unified reservation state", func() {
 				ExpectSingletonReconciled(ctx, controller)
 			}
 			Expect(recorder.Calls(capacitytype.EventReasonStalled)).To(BeNumerically(">=", 1))
-			expectUntainted(node)
+			expectOnDemand(nc, node)
 		})
-		It("should remove the taint when Modify fails", func() {
+		It("should keep the labels while EC2 decides an ambiguous Modify failure", func() {
 			cr := reservation("cr-1", 1)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			_, node, _ := makeNode()
+			nc, node, _ := makeNode()
 			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.Error.Set(&smithy.GenericAPIError{Code: "InternalError"}, fake.MaxCalls(1))
 			ExpectSingletonReconciled(ctx, controller)
 			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(1))
+			expectReserved(nc, node, "cr-1")
 			expectUntainted(node)
+			// The call never landed, so once the grace passes the move is retried without the labels flapping.
+			awsEnv.Clock.Step(6 * time.Minute)
+			rec := &labelRecorder{Client: env.Client}
+			ExpectSingletonReconciled(ctx, newController(rec))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.SuccessfulCalls()).To(Equal(1))
+			Expect(rec.labels).ToNot(ContainElement(karpv1.CapacityTypeOnDemand))
+			expectReserved(nc, node, "cr-1")
+		})
+		It("should revert the labels when Modify fails with a client error", func() {
+			cr := reservation("cr-1", 1)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc, node, _ := makeNode()
+			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidParameterCombination", Fault: smithy.FaultClient}, fake.MaxCalls(1))
+			spy := &modifySpy{Provider: awsEnv.InstanceProvider}
+			ExpectSingletonReconciled(ctx, capacitytype.NewController(awsEnv.Clock, env.Client, cloudProvider, spy, awsEnv.CapacityReservationProvider, recorder))
+			Expect(spy.labeledDuringCall).To(Equal([]bool{true}))
+			expectOnDemand(nc, node)
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
 		})
 	})
 
 	Context("Migration gate off", func() {
-		It("should clean up a leftover taint and annotation, still hold the slot, and relabel once EC2 covers the node", func() {
+		It("should clean up a leftover annotation, still hold the slot, and relabel once EC2 covers the node", func() {
 			cr := reservation("cr-1", 2)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
 			// A move left mid-flight by a gate flip or rollback.
@@ -193,9 +217,6 @@ var _ = Describe("Unified reservation state", func() {
 					v1.AnnotationCapacityReservationMigrationRequestedAt: awsEnv.Clock.Now().UTC().Format(time.RFC3339),
 				}
 			}})
-			node = ExpectExists(ctx, env.Client, node)
-			node.Spec.Taints = append(node.Spec.Taints, capacitytype.MigrationTaint)
-			ExpectApplied(ctx, env.Client, node)
 			_, err := awsEnv.CapacityReservationProvider.List(ctx, v1.CapacityReservationSelectorTerm{ID: "cr-1"})
 			Expect(err).ToNot(HaveOccurred())
 
@@ -306,6 +327,60 @@ var _ = Describe("Unified reservation state", func() {
 			awsEnv.Clock.Step(2 * time.Minute)
 			ExpectSingletonReconciled(ctx, controller)
 			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.SuccessfulCalls()).To(Equal(2))
+		})
+		It("should dry-run Modify before changing any label, and change none when the dry run is unauthorized", func() {
+			cr := reservation("cr-1", 5)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc, node, _ := makeNode()
+			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Fault: smithy.FaultClient}, fake.MaxCalls(0))
+			rec := &labelRecorder{Client: env.Client}
+			ctrl := newController(rec)
+			ExpectSingletonReconciled(ctx, ctrl)
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.FailedCalls()).To(Equal(1))
+			Expect(modifyCalls()).To(Equal(0))
+			Expect(rec.labels).ToNot(ContainElement(karpv1.CapacityTypeReserved))
+			expectOnDemand(nc, node)
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
+			Expect(recorder.Calls(capacitytype.EventReasonUnauthorized)).To(Equal(2))
+			ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 1, map[string]string{"result": "unauthorized", "case": "on_demand"})
+
+			// Paused: no dry run either, until the 10 minutes are up.
+			for range 9 {
+				awsEnv.Clock.Step(time.Minute)
+				ExpectSingletonReconciled(ctx, ctrl)
+			}
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Calls()).To(Equal(1))
+			Expect(rec.labels).ToNot(ContainElement(karpv1.CapacityTypeReserved))
+
+			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Error.Reset()
+			awsEnv.Clock.Step(2 * time.Minute)
+			ExpectSingletonReconciled(ctx, ctrl)
+			Expect(modifyCalls()).To(Equal(1))
+			expectReserved(nc, node, "cr-1")
+		})
+		It("should dry-run once per 5 minutes while authorized", func() {
+			cr := reservation("cr-1", 5)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			makeNode()
+			makeNode()
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(2))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Calls()).To(Equal(1))
+			dryRun := awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.CalledWithInput.At(0)
+			Expect(lo.FromPtr(dryRun.DryRun)).To(BeTrue())
+			Expect(lo.FromPtr(dryRun.CapacityReservationSpecification.CapacityReservationTarget.CapacityReservationId)).To(Equal("cr-1"))
+
+			awsEnv.Clock.Step(time.Minute)
+			makeNode()
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(3))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Calls()).To(Equal(1))
+
+			awsEnv.Clock.Step(5 * time.Minute)
+			makeNode()
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(4))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Calls()).To(Equal(2))
 		})
 		It("should still demote reserved nodes while paused", func() {
 			cr := reservation("cr-1", 5)

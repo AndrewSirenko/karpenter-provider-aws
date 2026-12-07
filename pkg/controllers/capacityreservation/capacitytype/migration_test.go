@@ -25,6 +25,7 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
@@ -101,14 +102,14 @@ var _ = Describe("Migration", func() {
 			// The pending slot is held against the reservation even though EC2 still reports 2 free.
 			Expect(awsEnv.CapacityReservationProvider.GetAvailableInstanceCount("cr-1")).To(Equal(1))
 
-			// Coverage lags: labels stay on-demand, the capacitytype controller leaves it alone, and nothing is re-issued.
+			// Coverage lags: the labels went first and stay, and nothing is re-issued.
 			for range 3 {
 				awsEnv.Clock.Step(time.Minute)
 				ExpectSingletonReconciled(ctx, controller)
 				ExpectSingletonReconciled(ctx, controller)
 			}
 			Expect(modifyCalls()).To(Equal(1))
-			expectOnDemand(nc, node)
+			expectReserved(nc, node, "cr-1")
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-1"))
 
 			cover(id)
@@ -128,38 +129,65 @@ var _ = Describe("Migration", func() {
 			Expect(cpNC.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeReserved))
 			Expect(cpNC.Labels).To(HaveKeyWithValue(corecloudprovider.ReservationIDLabel, "cr-1"))
 		})
-		It("should taint the node only around the Modify call, not while the move is pending", func() {
+		It("should relabel the node reserved before the Modify call, without a taint, and keep the labels while the move is pending", func() {
 			cr := reservation("cr-1", 2)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
 			nc, node, id := makeNode()
 			spy := &modifySpy{Provider: awsEnv.InstanceProvider}
 			ExpectSingletonReconciled(ctx, capacitytype.NewController(awsEnv.Clock, env.Client, cloudProvider, spy, awsEnv.CapacityReservationProvider, recorder))
 			Expect(modifyCalls()).To(Equal(1))
-			Expect(spy.taintedDuringCall).To(Equal([]bool{true}))
+			Expect(spy.labeledDuringCall).To(Equal([]bool{true}))
 			expectUntainted(node)
+			expectReserved(nc, node, "cr-1")
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-1"))
+			awsEnv.Clock.Step(time.Minute)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-1")
+			cover(id)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-1")
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
+			Expect(recorder.Calls(capacitytype.EventReasonCompleted)).To(Equal(1))
+		})
+		It("should demote a pending move EC2 still hasn't covered after the visibility grace, and relabel it once covered", func() {
+			cr := reservation("cr-1", 2)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc, node, id := makeNode()
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-1")
+			awsEnv.Clock.Step(6 * time.Minute)
+			ExpectSingletonReconciled(ctx, controller)
+			expectOnDemand(nc, node)
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-1"))
 			cover(id)
 			ExpectSingletonReconciled(ctx, controller)
 			expectReserved(nc, node, "cr-1")
-			expectUntainted(node)
 		})
-		It("should not taint a node whose pods reject the reservation", func() {
+		It("should not relabel a node whose pods reject the reservation", func() {
 			cr := reservation("cr-1", 2)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			_, node, _ := makeNode()
+			nc, node, _ := makeNode()
 			pod := coretest.Pod(coretest.PodOptions{NodeName: node.Name, NodeSelector: map[string]string{karpv1.CapacityTypeLabelKey: karpv1.CapacityTypeOnDemand}})
 			ExpectApplied(ctx, env.Client, pod)
-			ExpectSingletonReconciled(ctx, controller)
+			rec := &labelRecorder{Client: env.Client}
+			ExpectSingletonReconciled(ctx, newController(rec))
 			Expect(modifyCalls()).To(Equal(0))
-			Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(capacitytype.MigrationTaint))
+			Expect(rec.labels).ToNot(ContainElement(karpv1.CapacityTypeReserved))
+			expectOnDemand(nc, node)
 		})
-		It("should remove a migration taint left behind with no pending move", func() {
-			_, node, _ := makeNode()
-			node = ExpectExists(ctx, env.Client, node)
-			node.Spec.Taints = append(node.Spec.Taints, capacitytype.MigrationTaint)
-			ExpectApplied(ctx, env.Client, node)
-			ExpectSingletonReconciled(ctx, controller)
-			Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(capacitytype.MigrationTaint))
+		It("should revert the labels when a pod that rejects the reservation lands before the relabel", func() {
+			cr := reservation("cr-1", 2)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc, node, _ := makeNode()
+			rec := &labelRecorder{Client: env.Client, after: func(obj client.Object) {
+				if _, ok := obj.(*karpv1.NodeClaim); ok && obj.GetLabels()[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
+					ExpectApplied(ctx, env.Client, coretest.Pod(coretest.PodOptions{NodeName: node.Name, NodeSelector: map[string]string{karpv1.CapacityTypeLabelKey: karpv1.CapacityTypeOnDemand}}))
+				}
+			}}
+			ExpectSingletonReconciled(ctx, newController(rec))
+			Expect(modifyCalls()).To(Equal(0))
+			expectOnDemand(nc, node)
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
 		})
 		It("should hold a covered slot until the next EC2 sync includes it", func() {
 			cr := reservation("cr-1", 2)
@@ -335,9 +363,9 @@ var _ = Describe("Migration", func() {
 				}))
 				ExpectSingletonReconciled(lctx, controller)
 				Expect(modifyCalls()).To(Equal(expected))
-				for _, node := range nodes {
-					Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(capacitytype.MigrationTaint))
-				}
+				Expect(lo.CountBy(nodes, func(node *corev1.Node) bool {
+					return ExpectExists(ctx, env.Client, node).Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved
+				})).To(Equal(expected))
 			},
 			Entry("2 per minute", 2, 2),
 			Entry("0 pauses migration", 0, 0),
@@ -856,7 +884,7 @@ var _ = Describe("Migration", func() {
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
 			Expect(recorder.Calls(capacitytype.EventReasonFailed)).To(Equal(1))
 			expectOnDemand(nc, node)
-			Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(capacitytype.MigrationTaint))
+			expectUntainted(node)
 			Expect(awsEnv.CapacityReservationProvider.GetAvailableInstanceCount("cr-1")).To(Equal(5))
 
 			ExpectSingletonReconciled(ctx, controller)
@@ -963,7 +991,8 @@ var _ = Describe("Migration", func() {
 			awsEnv.EC2API.Instances.Store(id, inst)
 			setReservations([]ec2types.CapacityReservation{cr2}, cr2)
 			ExpectSingletonReconciled(ctx, controller)
-			expectOnDemand(nc, node)
+			// Re-targeted reserved to reserved, labeled cr-2 before the call.
+			expectReserved(nc, node, "cr-2")
 			ExpectSingletonReconciled(ctx, controller)
 			cover(id)
 			ExpectSingletonReconciled(ctx, controller)
@@ -976,7 +1005,7 @@ var _ = Describe("Migration", func() {
 			Expect([]any{nc.UID, node.UID, pod.UID}).To(Equal([]any{ncUID, nodeUID, podUID}))
 			Expect(nc.DeletionTimestamp.IsZero() && node.DeletionTimestamp.IsZero() && pod.DeletionTimestamp.IsZero()).To(BeTrue())
 			Expect(pod.Spec.NodeName).To(Equal(node.Name))
-			Expect(node.Spec.Taints).ToNot(ContainElement(capacitytype.MigrationTaint))
+			Expect(node.Spec.Taints).ToNot(ContainElement(HaveField("Key", migrationTaintKey)))
 		})
 		DescribeTable("should always send capacity-reservations-only with the target, so older releases still classify the node reserved",
 			func(instance func(*ec2types.Instance)) {
@@ -1012,16 +1041,20 @@ var _ = Describe("Migration", func() {
 			Expect(modifyCalls()).To(Equal(0))
 			expectOnDemand(nc, node)
 		})
-		It("should keep a node labeled on-demand until EC2 reports it covered, then relabel it on the next pass", func() {
+		It("should keep a node labeled reserved for at most the visibility grace before EC2 covers it, then relabel it once covered", func() {
 			cr := reservation("cr-1", 2)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
 			nc, node, id := makeNode()
-			for range 5 {
+			for range 4 {
 				ExpectSingletonReconciled(ctx, controller)
 				ExpectSingletonReconciled(ctx, controller)
-				expectOnDemand(nc, node)
+				expectReserved(nc, node, "cr-1")
 				awsEnv.Clock.Step(time.Minute)
 			}
+			awsEnv.Clock.Step(time.Minute)
+			ExpectSingletonReconciled(ctx, controller)
+			expectOnDemand(nc, node)
+			Expect(modifyCalls()).To(Equal(1))
 			cover(id)
 			ExpectSingletonReconciled(ctx, controller)
 			expectReserved(nc, node, "cr-1")

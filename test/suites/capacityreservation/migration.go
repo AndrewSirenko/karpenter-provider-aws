@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -34,6 +35,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
@@ -165,8 +167,6 @@ func RegisterTests() bool {
 			Expect(Env.Client.Get(Env.Context, client.ObjectKeyFromObject(node), n)).To(Succeed())
 			Expect(n.UID).To(Equal(node.UID))
 			Expect(n.Status.NodeInfo.BootID).To(Equal(node.Status.NodeInfo.BootID))
-			// The migration taint only lives around the Modify call.
-			Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.Key == v1.TaintKeyCapacityReservationMigration })).To(BeFalse())
 			p := &corev1.Pod{}
 			Expect(Env.Client.Get(Env.Context, client.ObjectKeyFromObject(pod), p)).To(Succeed())
 			Expect(p.UID).To(Equal(pod.UID))
@@ -179,7 +179,6 @@ func RegisterTests() bool {
 			Consistently(func(g Gomega) {
 				n := stopIfReplaced(node, nil)
 				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
-				g.Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.Key == v1.TaintKeyCapacityReservationMigration })).To(BeFalse())
 				instance := Env.GetInstance(node.Name)
 				g.Expect(instance.CapacityReservationId).To(BeNil())
 				g.Expect(instance.CapacityReservationSpecification.CapacityReservationTarget).To(BeNil())
@@ -193,7 +192,6 @@ func RegisterTests() bool {
 				n := stopIfReplaced(node, nodeClaim)
 				g.Expect(n.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeReserved))
 				g.Expect(n.Labels).To(HaveKeyWithValue(v1.LabelCapacityReservationID, id))
-				g.Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.Key == v1.TaintKeyCapacityReservationMigration })).To(BeFalse())
 				g.Expect(lo.FromPtr(Env.GetInstance(node.Name).CapacityReservationId)).To(Equal(id))
 			}).WithTimeout(duration).WithPolling(20 * time.Second).Should(Succeed())
 		}
@@ -460,7 +458,7 @@ func RegisterTests() bool {
 			})).To(BeEmpty())
 		})
 		// Changes the controller's IAM policy, so run it on its own and last.
-		It("should tell the customer and move nothing when the controller can't modify instances", Label("missing-iam"), func() {
+		It("should tell the customer, move nothing and never relabel when the controller can't modify instances", Label("missing-iam"), func() {
 			const action = "ec2:ModifyInstanceCapacityReservationAttributes"
 			const message = "Missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing in-place capacity reservation migration for 10m0s"
 			policyARN := os.Getenv("CONTROLLER_POLICY_ARN")
@@ -527,6 +525,37 @@ func RegisterTests() bool {
 			nodeClaim := nodeClaimFor(node)
 			// IAM took about 150 s to deny the action in earlier runs.
 			time.Sleep(time.Until(removed.Add(150 * time.Second)))
+			// Labels go first on a move, so the Modify dry run must stop it before the node is ever labeled reserved.
+			var mu sync.Mutex
+			seen := sets.New[string]()
+			stop := make(chan struct{})
+			watched := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(watched)
+				for {
+					n := &corev1.Node{}
+					if err := Env.Client.Get(Env.Context, client.ObjectKeyFromObject(node), n); err == nil {
+						mu.Lock()
+						seen.Insert(n.Labels[karpv1.CapacityTypeLabelKey])
+						mu.Unlock()
+					}
+					select {
+					case <-stop:
+						return
+					case <-time.After(time.Second):
+					}
+				}
+			}()
+			stopWatching := func() {
+				GinkgoHelper()
+				close(stop)
+				<-watched
+				mu.Lock()
+				defer mu.Unlock()
+				By(fmt.Sprintf("capacity-type labels seen while the permission was missing: %v", sets.List(seen)))
+				Expect(sets.List(seen)).To(Equal([]string{karpv1.CapacityTypeOnDemand}))
+			}
 			selectReservation(cr.ID)
 			Eventually(func(g Gomega) {
 				events := &corev1.EventList{}
@@ -538,6 +567,7 @@ func RegisterTests() bool {
 				g.Expect(warned).To(ContainElements("EC2NodeClass/"+NodeClass.Name, "NodeClaim/"+nodeClaim.Name))
 			}).WithTimeout(migrationTimeout).WithPolling(10 * time.Second).Should(Succeed())
 			consistentlyNotMoved(node, 3*time.Minute)
+			stopWatching()
 
 			// Migration resumes once the permission is back and the 10-minute pause ends.
 			restore()
