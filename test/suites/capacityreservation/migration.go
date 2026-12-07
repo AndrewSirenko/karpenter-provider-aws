@@ -320,7 +320,10 @@ func RegisterTests() bool {
 				attempts := migrationMetric("attempts_total", nil)
 				consistentlyNotMoved(node, 3*time.Minute)
 				Expect(migrationMetric("attempts_total", nil)).To(Equal(attempts))
-				Expect(migrationMetric("ineligible", map[string]string{"reason": reason})).To(BeNumerically(">=", 1))
+				ineligible := lo.SliceToMap(lo.Filter(Env.ExpectPodMetrics(), func(m common.PrometheusMetric, _ int) bool {
+					return m.Name == "karpenter_capacity_reservation_migration_ineligible"
+				}), func(m common.PrometheusMetric) (string, float64) { return m.Labels["reason"], m.Value })
+				Expect(ineligible).To(HaveKeyWithValue(reason, BeNumerically(">=", 1)))
 			},
 			Entry("the reservation is in another zone", func(cr aws.CapacityReservation) (string, string, []corev1.NodeSelectorRequirement) {
 				out, err := Env.EC2API.DescribeInstanceTypeOfferings(Env.Context, &ec2.DescribeInstanceTypeOfferingsInput{
@@ -566,11 +569,13 @@ func RegisterTests() bool {
 				})
 				g.Expect(warned).To(ContainElements("EC2NodeClass/"+NodeClass.Name, "NodeClaim/"+nodeClaim.Name))
 			}).WithTimeout(migrationTimeout).WithPolling(10 * time.Second).Should(Succeed())
+			warned := time.Now()
 			consistentlyNotMoved(node, 3*time.Minute)
 			stopWatching()
 
 			// Migration resumes once the permission is back and the 10-minute pause ends.
 			restore()
+			time.Sleep(time.Until(warned.Add(10 * time.Minute)))
 			eventuallyReservedIn(node, cr.ID)
 		})
 	})
