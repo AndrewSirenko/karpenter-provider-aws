@@ -16,6 +16,9 @@ package capacitytype_test
 
 import (
 	"context"
+	"errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sync"
 	"time"
 
@@ -65,6 +68,21 @@ func (r *labelRecorder) Patch(ctx context.Context, obj client.Object, patch clie
 		r.after(obj)
 	}
 	return nil
+}
+
+// conflictOnce returns a Conflict for the first NodeClaim patch that labels it reserved, like another writer updating
+// the NodeClaim between the controller's annotate and relabel patches.
+type conflictOnce struct {
+	*labelRecorder
+	done bool
+}
+
+func (c *conflictOnce) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*karpv1.NodeClaim); ok && !c.done && obj.GetLabels()[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
+		c.done = true
+		return apierrors.NewConflict(schema.GroupResource{Resource: "nodeclaims"}, obj.GetName(), errors.New("the object has been modified"))
+	}
+	return c.labelRecorder.Patch(ctx, obj, patch, opts...)
 }
 
 func histogram() (uint64, float64) {
@@ -178,6 +196,21 @@ var _ = Describe("Unified reservation state", func() {
 			}
 			Expect(recorder.Calls(capacitytype.EventReasonStalled)).To(BeNumerically(">=", 1))
 			expectOnDemand(nc, node)
+		})
+		It("BB3-10 should retry the relabel after a NodeClaim conflict instead of flipping back and backing off", func() {
+			cr := reservation("cr-1", 2)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc, node, _ := makeNode()
+			awsEnv.EC2API.ModifyInstanceCapacityReservationCoverage.Store(true)
+			rec := &conflictOnce{labelRecorder: &labelRecorder{Client: env.Client}}
+			ExpectSingletonReconciled(ctx, newController(rec))
+			Expect(rec.done).To(BeTrue())
+			Expect(modifyCalls()).To(Equal(1))
+			expectReserved(nc, node, "cr-1")
+			// The first patch is the annotation, while still on-demand; nothing may flip back after the relabel.
+			first := lo.IndexOf(rec.labels, karpv1.CapacityTypeReserved)
+			Expect(first).To(BeNumerically(">=", 0))
+			Expect(rec.labels[first:]).ToNot(ContainElement(karpv1.CapacityTypeOnDemand))
 		})
 		It("should keep the labels while EC2 decides an ambiguous Modify failure", func() {
 			cr := reservation("cr-1", 1)

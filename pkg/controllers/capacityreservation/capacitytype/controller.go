@@ -764,8 +764,17 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		if err == nil {
 			err = c.relabel(ctx, nc, nodes, target, false)
 		}
+		if errors.IsConflict(err) {
+			// Another writer touched the NodeClaim since we annotated it; re-read it and relabel once more rather than
+			// flipping the labels back and backing off.
+			if err = c.kubeClient.Get(ctx, client.ObjectKeyFromObject(nc), nc); err == nil {
+				err = c.relabel(ctx, nc, nodes, target, false)
+			}
+		}
 		if err != nil {
-			c.backOff(inst.ID)
+			if !errors.IsConflict(err) {
+				c.backOff(inst.ID)
+			}
 			errs = append(errs, err, c.revert(ctx, nc))
 			continue
 		}
