@@ -78,9 +78,13 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	if err != nil {
 		return reconciler.Result{}, fmt.Errorf("listing instance types, %w", err)
 	}
-	ec2CRs, err := c.crProvider.List(ctx, lo.FilterMap(ncs, func(nc *karpv1.NodeClaim, _ int) (v1.CapacityReservationSelectorTerm, bool) {
+	// One term per reservation, not per NodeClaim, so a cold cache costs one call per reservation.
+	ids := lo.Uniq(lo.FilterMap(ncs, func(nc *karpv1.NodeClaim, _ int) (string, bool) {
 		id, ok := nc.Labels[cloudprovider.ReservationIDLabel]
-		return v1.CapacityReservationSelectorTerm{ID: id}, ok
+		return id, ok
+	}))
+	ec2CRs, err := c.crProvider.List(ctx, lo.Map(ids, func(id string, _ int) v1.CapacityReservationSelectorTerm {
+		return v1.CapacityReservationSelectorTerm{ID: id}
 	})...)
 	if err != nil {
 		return reconciler.Result{}, fmt.Errorf("getting capacity reservations, %w", err)
