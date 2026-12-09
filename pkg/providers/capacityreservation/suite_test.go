@@ -97,6 +97,17 @@ var _ = Describe("Capacity Reservation Provider", func() {
 			reservations[*cr.CapacityReservationId] = int(*cr.AvailableInstanceCount)
 		}
 	})
+	Context("Queries", func() {
+		It("should call DescribeCapacityReservations once per distinct reservation, however many terms repeat it", func() {
+			terms := lo.Times(50, func(i int) v1.CapacityReservationSelectorTerm {
+				return v1.CapacityReservationSelectorTerm{ID: lo.Ternary(i%2 == 0, "cr-m5.large-1a-1", "cr-m5.large-1a-2")}
+			})
+			crs, err := awsEnv.CapacityReservationProvider.List(ctx, terms...)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(crs).To(HaveLen(2))
+			Expect(awsEnv.EC2API.DescribeCapacityReservationsInputs.Len()).To(Equal(2))
+		})
+	})
 	Context("Availability Cache", func() {
 		It("should sync availability cache when listing reservations", func() {
 			crs, err := awsEnv.CapacityReservationProvider.List(ctx, v1.CapacityReservationSelectorTerm{
