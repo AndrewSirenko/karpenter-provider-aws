@@ -67,6 +67,10 @@ const (
 	initialBackoff      = 5 * time.Minute
 	maxBackoff          = time.Hour
 	unauthorizedBackoff = 10 * time.Minute
+	// unauthorizedBeforePause is how many distinct instances one pass may find unauthorized before migration pauses for
+	// every node. Below it only those instances back off, so an IAM policy or SCP that denies a few instances (for
+	// example by tag) doesn't stop every other move.
+	unauthorizedBeforePause = 3
 	// permissionCheckTTL is how long a successful Modify dry run is trusted before the next relabel.
 	permissionCheckTTL = 5 * time.Minute
 	// DescribeInstances can lag a Modify, so a missing target isn't trusted until this long after the call.
@@ -160,6 +164,8 @@ type pass struct {
 	usable      sets.Set[string] // instances that saw a free compatible slot this pass
 	stalled     int
 	requeue     bool
+	// unauthorized counts instances this pass found unauthorized.
+	unauthorized int
 	// start is when the pass began; a slot found free in this pass was usable from then, however long the node waited
 	// for the Modify rate limit.
 	start time.Time
@@ -741,9 +747,9 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		})
 		target := reservations[0]
 		// Nothing is relabeled unless the controller may call Modify, so missing IAM never flips a label.
-		if ok, err := c.checkPermission(ctx, p, cand, target); !ok {
+		if ok, stop, err := c.checkPermission(ctx, p, cand, target); !ok {
 			errs = append(errs, err)
-			stopped = true
+			stopped = stop
 			continue
 		}
 		// Record intent first so a crash after the call still leaves durable state for the ledger.
@@ -798,8 +804,7 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		case cloudprovider.IsNodeClaimNotFoundError(err):
 		case awserrors.IsUnauthorizedOperationError(err):
 			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultUnauthorized, caseLabel.Name: cand.caseLabel})
-			c.pauseUnauthorized(ctx, p, nc, err)
-			stopped = true
+			stopped = c.unauthorized(ctx, p, nc, inst.ID, err)
 		case awserrors.IsRateLimitedError(err):
 			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultThrottled, caseLabel.Name: cand.caseLabel})
 			stopped = true
@@ -947,33 +952,40 @@ func (c *Controller) revert(ctx context.Context, nc *karpv1.NodeClaim) error {
 	return multierr.Combine(c.clearTarget(ctx, nc), c.demote(ctx, nc))
 }
 
-// checkPermission dry-runs the Modify call for the first move after permissionCheckTTL, so a missing permission pauses
-// migration before any label changes.
-func (c *Controller) checkPermission(ctx context.Context, p *pass, cand *candidate, target string) (bool, error) {
+// checkPermission dry-runs the Modify call for the first move after permissionCheckTTL, so a missing permission is
+// found before any label changes. It reports whether the move may go ahead, and whether the pass should stop.
+func (c *Controller) checkPermission(ctx context.Context, p *pass, cand *candidate, target string) (bool, bool, error) {
 	if c.clk.Now().Before(c.authorizedUntil) {
-		return true, nil
+		return true, false, nil
 	}
 	err := c.instanceProvider.CheckModifyCapacityReservationTarget(ctx, cand.instance.ID, target)
 	if err == nil {
 		c.authorizedUntil = c.clk.Now().Add(permissionCheckTTL)
-		return true, nil
+		return true, false, nil
 	}
 	if awserrors.IsUnauthorizedOperationError(err) {
 		MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultUnauthorized, caseLabel.Name: cand.caseLabel})
-		c.pauseUnauthorized(ctx, p, cand.nodeClaim, err)
-		return false, nil
+		return false, c.unauthorized(ctx, p, cand.nodeClaim, cand.instance.ID, err), nil
 	}
-	return false, fmt.Errorf("checking permission to modify instance capacity reservation attributes, %w", err)
+	return false, true, fmt.Errorf("checking permission to modify instance capacity reservation attributes, %w", err)
 }
 
-func (c *Controller) pauseUnauthorized(ctx context.Context, p *pass, nc *karpv1.NodeClaim, err error) {
-	c.unauthorizedUntil = c.clk.Now().Add(unauthorizedBackoff)
+// unauthorized backs off an instance the controller may not modify, tells the customer, and pauses migration for every
+// node once unauthorizedBeforePause instances in one pass were denied. It reports whether migration paused.
+func (c *Controller) unauthorized(ctx context.Context, p *pass, nc *karpv1.NodeClaim, instanceID string, err error) bool {
+	c.backoff[instanceID] = backoffEntry{next: c.clk.Now().Add(unauthorizedBackoff), delay: unauthorizedBackoff}
 	c.authorizedUntil = time.Time{}
+	p.unauthorized++
 	if nodeClass, _ := c.nodeClass(ctx, p, nc); nodeClass != nil {
 		c.recorder.Publish(unauthorizedEvent(nodeClass, unauthorizedBackoff))
 	}
 	c.recorder.Publish(unauthorizedEvent(nc, unauthorizedBackoff))
-	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc)).Error(err, "missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing capacity reservation migration", "duration", unauthorizedBackoff)
+	paused := p.unauthorized >= unauthorizedBeforePause
+	if paused {
+		c.unauthorizedUntil = c.clk.Now().Add(unauthorizedBackoff)
+	}
+	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc), "paused-all", paused).Error(err, "missing permission ec2:ModifyInstanceCapacityReservationAttributes, pausing capacity reservation migration", "duration", unauthorizedBackoff)
+	return paused
 }
 
 // isActive reports whether a reservation is still active; List returns active, unexpired reservations only.

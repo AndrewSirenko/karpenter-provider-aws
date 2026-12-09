@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
@@ -289,14 +290,15 @@ var _ = Describe("Unified reservation state", func() {
 	})
 
 	Context("UnauthorizedOperation", func() {
-		It("should pause migration for 10 minutes and tell the customer on the EC2NodeClass", func() {
+		It("should back off each denied node for 10 minutes and tell the customer on the EC2NodeClass", func() {
 			cr := reservation("cr-1", 5)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
 			nc, node, _ := makeNode()
 			nc2, node2, _ := makeNode()
 			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Fault: smithy.FaultClient}, fake.MaxCalls(0))
 			ExpectSingletonReconciled(ctx, controller)
-			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(1))
+			// Each denied node backs off on its own; fewer than 3 denials in a pass don't pause everything.
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(2))
 			var kinds []string
 			recorder.ForEachEvent(func(evt events.Event) {
 				if evt.Reason == capacitytype.EventReasonUnauthorized {
@@ -310,15 +312,16 @@ var _ = Describe("Unified reservation state", func() {
 					}
 				}
 			})
-			Expect(kinds).To(ConsistOf("EC2NodeClass", "NodeClaim"))
-			ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 1, map[string]string{"result": "unauthorized", "case": "on_demand"})
+			Expect(kinds).To(ContainElement("EC2NodeClass"))
+			Expect(lo.Count(kinds, "NodeClaim")).To(Equal(2))
+			ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 2, map[string]string{"result": "unauthorized", "case": "on_demand"})
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
 
 			for range 9 {
 				awsEnv.Clock.Step(time.Minute)
 				ExpectSingletonReconciled(ctx, controller)
 			}
-			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(1))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(2))
 			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.SuccessfulCalls()).To(Equal(0))
 			expectOnDemand(nc, node)
 			expectOnDemand(nc2, node2)
@@ -384,7 +387,57 @@ var _ = Describe("Unified reservation state", func() {
 			Expect(modifyCalls()).To(Equal(4))
 			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Calls()).To(Equal(2))
 		})
-		It("should still demote reserved nodes while paused", func() {
+		It("BB3-3 should keep moving other nodes when IAM denies only one instance", func() {
+			cr := reservation("cr-1", 5)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			nc1, node1, id1 := makeNode()
+			nc2, node2, _ := makeNode()
+			nc3, node3, _ := makeNode()
+			// Deny the instance the controller tries first, so the dry run itself is the one that fails.
+			awsEnv.EC2API.ModifyUnauthorizedInstances.Store(id1, true)
+			callsFor := func(id string) int {
+				n := 0
+				for _, b := range []*fake.MockedFunction[ec2.ModifyInstanceCapacityReservationAttributesInput, ec2.ModifyInstanceCapacityReservationAttributesOutput]{
+					&awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior, &awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior} {
+					b.CalledWithInput.ForEach(func(in *ec2.ModifyInstanceCapacityReservationAttributesInput) {
+						if lo.FromPtr(in.InstanceId) == id {
+							n++
+						}
+					})
+				}
+				return n
+			}
+			ExpectSingletonReconciled(ctx, controller)
+			expectOnDemand(nc1, node1)
+			expectReserved(nc2, node2, "cr-1")
+			expectReserved(nc3, node3, "cr-1")
+			Expect(ExpectExists(ctx, env.Client, nc1).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
+			Expect(callsFor(id1)).To(Equal(1))
+			// Only the denied instance backs off; it's retried after the 10 minutes.
+			awsEnv.Clock.Step(5 * time.Minute)
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(callsFor(id1)).To(Equal(1))
+			awsEnv.Clock.Step(6 * time.Minute)
+			awsEnv.EC2API.ModifyUnauthorizedInstances.Delete(id1)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc1, node1, "cr-1")
+		})
+		It("BB3-3 should pause every move once 3 instances in one pass are unauthorized", func() {
+			cr := reservation("cr-1", 5)
+			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			var ids []string
+			for range 4 {
+				_, _, id := makeNode()
+				ids = append(ids, id)
+				awsEnv.EC2API.ModifyUnauthorizedInstances.Store(id, true)
+			}
+			rec := &labelRecorder{Client: env.Client}
+			ExpectSingletonReconciled(ctx, newController(rec))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.CalledWithInput.Len()).To(Equal(3))
+			Expect(modifyCalls()).To(Equal(0))
+			Expect(rec.labels).ToNot(ContainElement(karpv1.CapacityTypeReserved))
+		})
+		It("should demote a reserved node whose re-target is denied", func() {
 			cr := reservation("cr-1", 5)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
 			makeNode()
@@ -394,7 +447,7 @@ var _ = Describe("Unified reservation state", func() {
 			awsEnv.Clock.Step(time.Minute)
 			ExpectSingletonReconciled(ctx, controller)
 			expectOnDemand(nc, node)
-			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(1))
+			Expect(awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.FailedCalls()).To(Equal(2))
 		})
 	})
 

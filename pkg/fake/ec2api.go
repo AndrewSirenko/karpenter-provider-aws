@@ -78,6 +78,8 @@ type EC2Behavior struct {
 	ModifyInstanceCapacityReservationAttributesBehavior MockedFunction[ec2.ModifyInstanceCapacityReservationAttributesInput, ec2.ModifyInstanceCapacityReservationAttributesOutput]
 	// ModifyInstanceCapacityReservationAttributesDryRunBehavior records dry runs apart from real calls.
 	ModifyInstanceCapacityReservationAttributesDryRunBehavior MockedFunction[ec2.ModifyInstanceCapacityReservationAttributesInput, ec2.ModifyInstanceCapacityReservationAttributesOutput]
+	// ModifyUnauthorizedInstances lists instance IDs that Modify, dry run or not, rejects with UnauthorizedOperation.
+	ModifyUnauthorizedInstances sync.Map
 	// ModifyInstanceCapacityReservationCoverage makes the fake Modify also set CapacityReservationId (no coverage lag).
 	ModifyInstanceCapacityReservationCoverage stdatomic.Bool
 	// ModifyInstanceCapacityReservationCoverageFunc, if set, decides per call whether the fake Modify covers the instance.
@@ -103,6 +105,7 @@ var DefaultSupportedUsageClasses = []ec2types.UsageClassType{ec2types.UsageClass
 // Reset must be called between tests otherwise tests will pollute
 // each other.
 func (e *EC2API) Reset() {
+	e.ModifyUnauthorizedInstances.Clear()
 	e.DescribeCapacityReservationsInputs.Reset()
 	e.DescribeImagesOutput.Reset()
 	e.DescribeLaunchTemplatesOutput.Reset()
@@ -296,9 +299,18 @@ func (e *EC2API) RebootInstances(_ context.Context, input *ec2.RebootInstancesIn
 }
 
 func (e *EC2API) ModifyInstanceCapacityReservationAttributes(_ context.Context, input *ec2.ModifyInstanceCapacityReservationAttributesInput, _ ...func(*ec2.Options)) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
+	_, denied := e.ModifyUnauthorizedInstances.Load(lo.FromPtr(input.InstanceId))
 	if lo.FromPtr(input.DryRun) {
 		return e.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Invoke(input, func(*ec2.ModifyInstanceCapacityReservationAttributesInput) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
+			if denied {
+				return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "denied", Fault: smithy.FaultClient}
+			}
 			return nil, &smithy.GenericAPIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set"}
+		})
+	}
+	if denied {
+		return e.ModifyInstanceCapacityReservationAttributesBehavior.Invoke(input, func(*ec2.ModifyInstanceCapacityReservationAttributesInput) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
+			return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "denied", Fault: smithy.FaultClient}
 		})
 	}
 	return e.ModifyInstanceCapacityReservationAttributesBehavior.Invoke(input, func(input *ec2.ModifyInstanceCapacityReservationAttributesInput) (*ec2.ModifyInstanceCapacityReservationAttributesOutput, error) {
