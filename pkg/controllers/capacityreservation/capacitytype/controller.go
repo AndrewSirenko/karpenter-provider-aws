@@ -120,6 +120,7 @@ type Controller struct {
 	unauthorizedUntil time.Time
 	authorizedUntil   time.Time
 	modifies          []time.Time
+	publishedPending  sets.Set[string]
 }
 
 func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, instanceProvider instance.Provider,
@@ -134,6 +135,7 @@ func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider clou
 		backoff:          map[string]backoffEntry{},
 		moves:            map[string]move{},
 		usableSince:      map[string]time.Time{},
+		publishedPending: sets.New[string](),
 	}
 }
 
@@ -1026,14 +1028,19 @@ func (c *Controller) nodePool(ctx context.Context, p *pass, nc *karpv1.NodeClaim
 	return nodePool, nil
 }
 
+// publishGauges sets every series in place, so a scrape never sees a series missing between a reset and a set.
 func (c *Controller) publishGauges(p *pass) {
-	MigrationPending.Reset()
+	published := sets.New[string]()
 	for id, instances := range p.pending {
 		if instances.Len() != 0 {
 			MigrationPending.Set(float64(instances.Len()), map[string]string{reservationIDLabel.Name: id})
+			published.Insert(id)
 		}
 	}
-	MigrationIneligible.Reset()
+	for id := range c.publishedPending.Difference(published) {
+		MigrationPending.Delete(map[string]string{reservationIDLabel.Name: id})
+	}
+	c.publishedPending = published
 	for _, reason := range []string{reasonPreferenceOpen, reasonPodIncompatible, reasonNodePoolIncompatible, reasonNoCapacity, reasonNoCompatibleCR, reasonStandalone, reasonEmpty} {
 		MigrationIneligible.Set(float64(p.ineligible[reason]), map[string]string{reasonLabel.Name: reason})
 	}
