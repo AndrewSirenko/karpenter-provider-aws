@@ -28,7 +28,24 @@ const (
 	resultClientError  = "client_error"
 	resultUnauthorized = "unauthorized"
 	resultThrottled    = "throttled"
+	resultUnknown      = "unknown"
 	resultError        = "error"
+
+	permissionAuthorized   = "authorized"
+	permissionUnauthorized = "unauthorized"
+	permissionError        = "error"
+
+	revertPodIncompatible = "pod_incompatible"
+	revertModifyFailed    = "modify_failed"
+	revertPatchFailed     = "patch_failed"
+	revertGraceExpired    = "grace_expired"
+
+	pausedUnauthorized = "unauthorized"
+	pausedDisabled     = "disabled"
+
+	waitingUnauthorized = "paused_unauthorized"
+	waitingDisabled     = "paused_disabled"
+	waitingStopped      = "stopped"
 
 	caseOnDemand = "on_demand"
 	caseOrphaned = "orphaned"
@@ -52,6 +69,7 @@ var (
 			{Name: resultClientError, Help: "EC2 rejected the request, e.g. the transition or target is not allowed."},
 			{Name: resultUnauthorized, Help: "The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes."},
 			{Name: resultThrottled, Help: "EC2 throttled the request."},
+			{Name: resultUnknown, Help: "A server error or timeout, after which EC2 may or may not have applied the change; a later DescribeInstances decides."},
 			{Name: resultError, Help: "Any other error."},
 		},
 	}
@@ -79,6 +97,43 @@ var (
 			{Name: reasonNoCompatibleCR, Help: "No capacity reservation selected by the EC2NodeClass matches the instance."},
 			{Name: reasonStandalone, Help: "The NodeClaim has no NodePool."},
 			{Name: reasonEmpty, Help: "The node is empty and consolidatable, so consolidation is about to remove it."},
+		},
+	}
+
+	permissionLabel = opmetrics.Label{
+		Name: "result",
+		Help: "The outcome of the ModifyInstanceCapacityReservationAttributes dry run.",
+		Values: []opmetrics.Value{
+			{Name: permissionAuthorized, Help: "The controller role may call ModifyInstanceCapacityReservationAttributes."},
+			{Name: permissionUnauthorized, Help: "The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes; migration pauses for 10 minutes."},
+			{Name: permissionError, Help: "Any other error; no node is moved in this pass."},
+		},
+	}
+	revertLabel = opmetrics.Label{
+		Name: metrics.ReasonLabel,
+		Help: "Why a node labeled reserved before its Modify call was labeled on-demand again.",
+		Values: []opmetrics.Value{
+			{Name: revertPodIncompatible, Help: "A pod that rejects the reservation landed on the node before the relabel."},
+			{Name: revertModifyFailed, Help: "EC2 rejected the Modify call."},
+			{Name: revertPatchFailed, Help: "Relabeling the Node or NodeClaim failed."},
+			{Name: revertGraceExpired, Help: "EC2 didn't cover the node within the visibility grace after the call."},
+		},
+	}
+	pausedLabel = opmetrics.Label{
+		Name: metrics.ReasonLabel,
+		Help: "Why migration is paused.",
+		Values: []opmetrics.Value{
+			{Name: pausedUnauthorized, Help: "The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes."},
+			{Name: pausedDisabled, Help: "The Modify rate limit is set to 0."},
+		},
+	}
+	waitingLabel = opmetrics.Label{
+		Name: metrics.ReasonLabel,
+		Help: "Why an eligible node with a free slot wasn't moved in the last pass.",
+		Values: []opmetrics.Value{
+			{Name: waitingUnauthorized, Help: "Migration is paused because the controller role lacks ec2:ModifyInstanceCapacityReservationAttributes."},
+			{Name: waitingDisabled, Help: "The Modify rate limit is set to 0."},
+			{Name: waitingStopped, Help: "An earlier call in the pass was throttled or failed with an unknown outcome, so the pass stopped moving nodes."},
 		},
 	}
 
@@ -147,6 +202,83 @@ var (
 			Help:      "Number of on-demand or orphaned nodes not migrated in the last pass, by reason.",
 		},
 		[]opmetrics.Label{reasonLabel},
+		opmetrics.Alpha,
+	)
+	MigrationPermissionChecksTotal = opmetrics.NewPrometheusCounter(
+		crmetrics.Registry,
+		prometheus.CounterOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "permission_checks_total",
+			Help:      "Number of ModifyInstanceCapacityReservationAttributes dry runs made before relabeling a node, by result.",
+		},
+		[]opmetrics.Label{permissionLabel},
+		opmetrics.Alpha,
+	)
+	MigrationLabelRevertedTotal = opmetrics.NewPrometheusCounter(
+		crmetrics.Registry,
+		prometheus.CounterOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "label_reverted_total",
+			Help:      "Number of nodes labeled reserved for a move and then labeled on-demand again, by reason.",
+		},
+		[]opmetrics.Label{revertLabel},
+		opmetrics.Alpha,
+	)
+	MigrationFlapsTotal = opmetrics.NewPrometheusCounter(
+		crmetrics.Registry,
+		prometheus.CounterOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "flaps_total",
+			Help:      "Number of nodes relabeled reserved within 10 minutes of being relabeled on-demand.",
+		},
+		[]opmetrics.Label{},
+		opmetrics.Alpha,
+	)
+	MigrationUncovered = opmetrics.NewPrometheusGauge(
+		crmetrics.Registry,
+		prometheus.GaugeOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "uncovered",
+			Help:      "Number of nodes labeled reserved for a move that EC2 doesn't report covered yet.",
+		},
+		[]opmetrics.Label{},
+		opmetrics.Alpha,
+	)
+	MigrationUncoveredOldestSeconds = opmetrics.NewPrometheusGauge(
+		crmetrics.Registry,
+		prometheus.GaugeOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "uncovered_oldest_seconds",
+			Help:      "Seconds since the Modify call for the longest-uncovered node labeled reserved, or 0.",
+		},
+		[]opmetrics.Label{},
+		opmetrics.Alpha,
+	)
+	MigrationPaused = opmetrics.NewPrometheusGauge(
+		crmetrics.Registry,
+		prometheus.GaugeOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "paused",
+			Help:      "1 when migration is paused, by reason, else 0.",
+		},
+		[]opmetrics.Label{pausedLabel},
+		opmetrics.Alpha,
+	)
+	MigrationWaiting = opmetrics.NewPrometheusGauge(
+		crmetrics.Registry,
+		prometheus.GaugeOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: subsystem,
+			Name:      "waiting",
+			Help:      "Number of eligible on-demand or orphaned nodes with a free slot in a compatible capacity reservation that weren't moved in the last pass, by reason. Each one is a paid reservation slot left idle while an on-demand node runs.",
+		},
+		[]opmetrics.Label{waitingLabel},
 		opmetrics.Alpha,
 	)
 )

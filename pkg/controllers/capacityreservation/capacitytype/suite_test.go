@@ -99,6 +99,9 @@ var _ = BeforeEach(func() {
 	capacitytype.MigrationAttemptsTotal.Reset()
 	capacitytype.MigrationIneligible.Reset()
 	capacitytype.MigrationCompletedTotal.Reset()
+	capacitytype.MigrationPermissionChecksTotal.Reset()
+	capacitytype.MigrationLabelRevertedTotal.Reset()
+	capacitytype.MigrationFlapsTotal.Reset()
 	controller = newController(env.Client)
 	nodeClass = test.EC2NodeClass()
 	nodePool = coretest.NodePool(karpv1.NodePool{Spec: karpv1.NodePoolSpec{Template: karpv1.NodeClaimTemplate{Spec: karpv1.NodeClaimTemplateSpec{

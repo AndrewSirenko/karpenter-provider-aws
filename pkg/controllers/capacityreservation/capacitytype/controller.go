@@ -69,6 +69,8 @@ const (
 	unauthorizedBackoff = 10 * time.Minute
 	// permissionCheckTTL is how long a successful Modify dry run is trusted before the next relabel.
 	permissionCheckTTL = 5 * time.Minute
+	// flapWindow is how soon a relabel to reserved after a relabel to on-demand counts as a flap.
+	flapWindow = 10 * time.Minute
 	// DescribeInstances can lag a Modify, so a missing target isn't trusted until this long after the call.
 	modifyVisibilityGrace = 5 * time.Minute
 	// minRemainingLifetime skips reservations about to end. EC2 ends a reservation up to an hour after its end date,
@@ -121,6 +123,8 @@ type Controller struct {
 	authorizedUntil   time.Time
 	modifies          []time.Time
 	publishedPending  sets.Set[string]
+	// demotedAt records when this controller last relabeled a NodeClaim on-demand, to count flaps.
+	demotedAt map[string]time.Time
 }
 
 func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, instanceProvider instance.Provider,
@@ -136,6 +140,7 @@ func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider clou
 		moves:            map[string]move{},
 		usableSince:      map[string]time.Time{},
 		publishedPending: sets.New[string](),
+		demotedAt:        map[string]time.Time{},
 	}
 }
 
@@ -152,16 +157,19 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 
 // pass memoizes API reads for one reconcile.
 type pass struct {
-	nodeClasses map[string]*v1.EC2NodeClass
-	nodePools   map[string]*karpv1.NodePool
-	raw         map[string]map[string]*ec2types.CapacityReservation // nodeclass name -> reservation id -> reservation
-	active      map[string]bool
-	pending     map[string]sets.Set[string]
-	endTimes    map[string]*time.Time // reservation id -> end time, nil if it doesn't end
-	ineligible  map[string]int
-	usable      sets.Set[string] // instances that saw a free compatible slot this pass
-	stalled     int
-	requeue     bool
+	nodeClasses     map[string]*v1.EC2NodeClass
+	nodePools       map[string]*karpv1.NodePool
+	raw             map[string]map[string]*ec2types.CapacityReservation // nodeclass name -> reservation id -> reservation
+	active          map[string]bool
+	pending         map[string]sets.Set[string]
+	endTimes        map[string]*time.Time // reservation id -> end time, nil if it doesn't end
+	ineligible      map[string]int
+	usable          sets.Set[string] // instances that saw a free compatible slot this pass
+	stalled         int
+	requeue         bool
+	uncovered       int
+	uncoveredOldest time.Duration
+	waiting         map[string]int
 	// start is when the pass began; a slot found free in this pass was usable from then, however long the node waited
 	// for the Modify rate limit.
 	start time.Time
@@ -198,6 +206,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		ineligible:  map[string]int{},
 		usable:      sets.New[string](),
 		start:       c.clk.Now(),
+		waiting:     map[string]int{},
 	}
 	c.prune(byID)
 	migrating := MigrationEnabled(ctx)
@@ -229,7 +238,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return candidates[i].nodeClaim.Name < candidates[j].nodeClaim.Name
 	})
 	errs = append(errs, c.migrate(ctx, p, candidates)...)
-	c.publishGauges(p)
+	c.publishGauges(ctx, p)
 
 	// Errors are per node, so one object we can't patch doesn't slow the pass down for every other node.
 	errs = lo.Compact(errs)
@@ -279,9 +288,13 @@ func (c *Controller) reconcileNodeClaim(ctx context.Context, p *pass, nc *karpv1
 	// EC2 doesn't cover the instance as reserved, so it must not stay labeled reserved past this pass.
 	if target != "" {
 		pending, err := c.reconcilePending(ctx, p, nc, inst, target, migrating)
-		if pending && c.withinGrace(nc) && labeledReserved(nc, target) {
-			// The labels went first; they stay while EC2 catches up, for at most the visibility grace.
-			return nil, err
+		if pending && labeledReserved(nc, target) {
+			if c.withinGrace(nc) {
+				// The labels went first; they stay while EC2 catches up, for at most the visibility grace.
+				c.trackUncovered(p, nc)
+				return nil, err
+			}
+			MigrationLabelRevertedTotal.Inc(map[string]string{revertLabel.Name: revertGraceExpired})
 		}
 		if err != nil || pending {
 			return nil, multierr.Combine(err, c.demote(ctx, nc))
@@ -291,7 +304,8 @@ func (c *Controller) reconcileNodeClaim(ctx context.Context, p *pass, nc *karpv1
 	}
 	reserved := nc.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved
 	var cand *candidate
-	if migrating && !c.clk.Now().Before(c.unauthorizedUntil) {
+	if migrating {
+		// Paused candidates are still found, so the waiting gauge shows the slots left idle; migrate doesn't move them.
 		cand, err = c.eligible(ctx, p, nc, inst, reserved)
 	}
 	if cand != nil && reserved {
@@ -445,6 +459,7 @@ func (c *Controller) relabel(ctx context.Context, nc *karpv1.NodeClaim, nodes []
 			return serrors.Wrap(fmt.Errorf("patching node, %w", err), "Node", klog.KObj(node))
 		}
 	}
+	wasReserved := nc.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved
 	stored := nc.DeepCopy()
 	nc.Labels = lo.Assign(nc.Labels, labels)
 	if clear {
@@ -454,7 +469,18 @@ func (c *Controller) relabel(ctx context.Context, nc *karpv1.NodeClaim, nodes []
 	if err := c.kubeClient.Patch(ctx, nc, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
 		return client.IgnoreNotFound(fmt.Errorf("patching nodeclaim, %w", err))
 	}
+	if !wasReserved {
+		c.countFlap(nc)
+	}
 	return nil
+}
+
+// countFlap counts a NodeClaim relabeled reserved soon after this controller relabeled it on-demand.
+func (c *Controller) countFlap(nc *karpv1.NodeClaim) {
+	if at, ok := c.demotedAt[nc.Name]; ok && c.clk.Since(at) < flapWindow {
+		MigrationFlapsTotal.Inc(map[string]string{})
+	}
+	delete(c.demotedAt, nc.Name)
 }
 
 func labeledReserved(nc *karpv1.NodeClaim, id string) bool {
@@ -513,6 +539,7 @@ func (c *Controller) demote(ctx context.Context, nc *karpv1.NodeClaim) error {
 		updated = true
 	}
 	if updated {
+		c.demotedAt[nc.Name] = c.clk.Now()
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nc)).V(1).Info("relabeled node on-demand")
 	}
 	return nil
@@ -719,6 +746,12 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 	stopped := false
 	for _, cand := range candidates {
 		nc, inst := cand.nodeClaim, cand.instance
+		if c.clk.Now().Before(c.unauthorizedUntil) {
+			if lo.SomeBy(cand.reservations, func(id string) bool { return c.crProvider.GetAvailableInstanceCount(id) > 0 }) {
+				p.waiting[waitingUnauthorized]++
+			}
+			continue
+		}
 		reservations, budgets, err := c.prepare(ctx, p, cand)
 		if err != nil || len(reservations) == 0 {
 			errs = append(errs, err)
@@ -729,6 +762,7 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 			c.usableSince[inst.ID] = p.start
 		}
 		if stopped || !c.waitForModify(ctx) {
+			p.waiting[lo.Ternary(!stopped, waitingDisabled, lo.Ternary(c.clk.Now().Before(c.unauthorizedUntil), waitingUnauthorized, waitingStopped))]++
 			continue
 		}
 		sort.SliceStable(reservations, func(i, j int) bool {
@@ -745,6 +779,7 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		// Nothing is relabeled unless the controller may call Modify, so missing IAM never flips a label.
 		if ok, err := c.checkPermission(ctx, p, cand, target); !ok {
 			errs = append(errs, err)
+			p.waiting[lo.Ternary(c.clk.Now().Before(c.unauthorizedUntil), waitingUnauthorized, waitingStopped)]++
 			stopped = true
 			continue
 		}
@@ -762,12 +797,12 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		}
 		if err != nil {
 			c.backOff(inst.ID)
-			errs = append(errs, err, c.revert(ctx, nc))
+			errs = append(errs, err, c.revert(ctx, nc, revertPatchFailed))
 			continue
 		}
 		// Pods that landed between the eligibility check and the relabel still block the move.
 		if ids, _, err := c.filterCompatible(ctx, p, nc, nodes, []string{target}); err != nil || len(ids) == 0 {
-			errs = append(errs, err, c.revert(ctx, nc))
+			errs = append(errs, err, c.revert(ctx, nc, revertPodIncompatible))
 			continue
 		}
 		c.modifies = append(c.modifies, c.clk.Now())
@@ -788,14 +823,14 @@ func (c *Controller) migrate(ctx context.Context, p *pass, candidates []*candida
 		}
 		if ambiguous(err) {
 			// EC2 may have applied it: keep the labels, annotation and hold, and let a later DescribeInstances decide.
-			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultError, caseLabel.Name: cand.caseLabel})
+			MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultUnknown, caseLabel.Name: cand.caseLabel})
 			c.backOff(inst.ID)
 			c.recorder.Publish(failedEvent(nc, target, err))
 			logger.Error(err, "failed re-targeting instance at capacity reservation, outcome unknown")
 			stopped = true
 			continue
 		}
-		errs = append(errs, c.revert(ctx, nc))
+		errs = append(errs, c.revert(ctx, nc, revertModifyFailed))
 		switch {
 		case cloudprovider.IsNodeClaimNotFoundError(err):
 		case awserrors.IsUnauthorizedOperationError(err):
@@ -846,6 +881,9 @@ func (c *Controller) checkCoverage(ctx context.Context, p *pass, issued []*candi
 		if getErrs[i] != nil || inst.CapacityType != karpv1.CapacityTypeReserved || inst.CapacityReservationState.CoveringID != target ||
 			inst.CapacityReservationState.TargetID != target {
 			errs = append(errs, cloudprovider.IgnoreNodeClaimNotFoundError(getErrs[i]))
+			if labeledReserved(cand.nodeClaim, target) {
+				c.trackUncovered(p, cand.nodeClaim)
+			}
 			p.requeue = true
 			continue
 		}
@@ -900,6 +938,11 @@ func (c *Controller) backOff(instanceID string) {
 }
 
 func (c *Controller) prune(instances map[string]*instance.Instance) {
+	for name, at := range c.demotedAt {
+		if c.clk.Since(at) >= flapWindow {
+			delete(c.demotedAt, name)
+		}
+	}
 	for id := range c.backoff {
 		if _, ok := instances[id]; !ok {
 			delete(c.backoff, id)
@@ -945,7 +988,10 @@ func (c *Controller) clearTarget(ctx context.Context, nc *karpv1.NodeClaim) erro
 }
 
 // revert undoes a relabel made before a Modify call that didn't happen or failed.
-func (c *Controller) revert(ctx context.Context, nc *karpv1.NodeClaim) error {
+func (c *Controller) revert(ctx context.Context, nc *karpv1.NodeClaim, reason string) error {
+	if labeledReserved(nc, nc.Annotations[v1.AnnotationCapacityReservationMigrationTarget]) {
+		MigrationLabelRevertedTotal.Inc(map[string]string{revertLabel.Name: reason})
+	}
 	return multierr.Combine(c.clearTarget(ctx, nc), c.demote(ctx, nc))
 }
 
@@ -957,14 +1003,16 @@ func (c *Controller) checkPermission(ctx context.Context, p *pass, cand *candida
 	}
 	err := c.instanceProvider.CheckModifyCapacityReservationTarget(ctx, cand.instance.ID, target)
 	if err == nil {
+		MigrationPermissionChecksTotal.Inc(map[string]string{permissionLabel.Name: permissionAuthorized})
 		c.authorizedUntil = c.clk.Now().Add(permissionCheckTTL)
 		return true, nil
 	}
 	if awserrors.IsUnauthorizedOperationError(err) {
-		MigrationAttemptsTotal.Inc(map[string]string{resultLabel.Name: resultUnauthorized, caseLabel.Name: cand.caseLabel})
+		MigrationPermissionChecksTotal.Inc(map[string]string{permissionLabel.Name: permissionUnauthorized})
 		c.pauseUnauthorized(ctx, p, cand.nodeClaim, err)
 		return false, nil
 	}
+	MigrationPermissionChecksTotal.Inc(map[string]string{permissionLabel.Name: permissionError})
 	return false, fmt.Errorf("checking permission to modify instance capacity reservation attributes, %w", err)
 }
 
@@ -1029,7 +1077,7 @@ func (c *Controller) nodePool(ctx context.Context, p *pass, nc *karpv1.NodeClaim
 }
 
 // publishGauges sets every series in place, so a scrape never sees a series missing between a reset and a set.
-func (c *Controller) publishGauges(p *pass) {
+func (c *Controller) publishGauges(ctx context.Context, p *pass) {
 	published := sets.New[string]()
 	for id, instances := range p.pending {
 		if instances.Len() != 0 {
@@ -1045,6 +1093,22 @@ func (c *Controller) publishGauges(p *pass) {
 		MigrationIneligible.Set(float64(p.ineligible[reason]), map[string]string{reasonLabel.Name: reason})
 	}
 	MigrationStalled.Set(float64(p.stalled), map[string]string{})
+	MigrationUncovered.Set(float64(p.uncovered), map[string]string{})
+	MigrationUncoveredOldestSeconds.Set(p.uncoveredOldest.Seconds(), map[string]string{})
+	enabled := MigrationEnabled(ctx)
+	MigrationPaused.Set(lo.Ternary(enabled && c.clk.Now().Before(c.unauthorizedUntil), 1.0, 0.0), map[string]string{pausedLabel.Name: pausedUnauthorized})
+	MigrationPaused.Set(lo.Ternary(enabled && options.FromContext(ctx).CapacityReservationMigrationMaxModifyPerSecond <= 0, 1.0, 0.0), map[string]string{pausedLabel.Name: pausedDisabled})
+	for _, reason := range []string{waitingUnauthorized, waitingDisabled, waitingStopped} {
+		MigrationWaiting.Set(float64(p.waiting[reason]), map[string]string{waitingLabel.Name: reason})
+	}
+}
+
+// trackUncovered counts a node labeled reserved for a move EC2 doesn't cover yet.
+func (c *Controller) trackUncovered(p *pass, nc *karpv1.NodeClaim) {
+	p.uncovered++
+	if requestedAt, err := time.Parse(time.RFC3339, nc.Annotations[v1.AnnotationCapacityReservationMigrationRequestedAt]); err == nil {
+		p.uncoveredOldest = max(p.uncoveredOldest, c.clk.Since(requestedAt))
+	}
 }
 
 // waitForModify blocks until another Modify call fits under the per-second limit. It returns false when the limit is 0,
