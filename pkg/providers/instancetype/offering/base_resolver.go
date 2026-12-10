@@ -128,22 +128,13 @@ func (r *BaseResolver) ResolveOfferings(
 					}
 				}
 				offering := &cloudprovider.Offering{
-					Requirements: scheduling.NewRequirements(
-						scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType),
-						scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zone),
-						scheduling.NewRequirement(cloudprovider.ReservationIDLabel, corev1.NodeSelectorOpDoesNotExist),
-						scheduling.NewRequirement(v1.LabelCapacityReservationType, corev1.NodeSelectorOpDoesNotExist),
-						scheduling.NewRequirement(v1.LabelCapacityReservationInterruptible, corev1.NodeSelectorOpDoesNotExist),
-					),
-					Price:     price,
-					Available: isCompatibleWithNodeClass && !isUnavailable && hasPrice && itZones.Has(zone) && !isZonalShifted,
+					Requirements: rc.baseOfferingRequirements(capacityType, zone, zonalInfo.ZoneID, zonefound),
+					Price:        price,
+					Available:    isCompatibleWithNodeClass && !isUnavailable && hasPrice && itZones.Has(zone) && !isZonalShifted,
 					// Only NodeClass incompatibility is permanent; ICE, a zonal shift and a missing price may all recover, so
 					// they leave the offering Compatible. A zone the type isn't offered in (or has no subnet in) also leaves
 					// it Compatible: that zone is already outside the instance type's zone requirement, so nothing waits on it.
 					Compatible: isCompatibleWithNodeClass,
-				}
-				if zonefound {
-					offering.Requirements.Add(scheduling.NewRequirement(v1.LabelTopologyZoneID, corev1.NodeSelectorOpIn, zonalInfo.ZoneID))
 				}
 				cachedOfferings = append(cachedOfferings, offering)
 			}
@@ -153,6 +144,39 @@ func (r *BaseResolver) ResolveOfferings(
 		offerings = append(offerings, cachedOfferings...)
 	}
 	return offerings
+}
+
+type baseRequirementsKey struct {
+	capacityType string
+	zone         string
+	zoneID       string
+	hasZoneID    bool
+}
+
+func (rc *ResolveContext) baseOfferingRequirements(capacityType, zone, zoneID string, hasZoneID bool) scheduling.Requirements {
+	key := baseRequirementsKey{capacityType: capacityType, zone: zone, zoneID: zoneID, hasZoneID: hasZoneID}
+	if rc.baseRequirements == nil {
+		rc.baseRequirements = map[baseRequirementsKey][]*scheduling.Requirement{}
+	}
+	shared, ok := rc.baseRequirements[key]
+	if !ok {
+		shared = []*scheduling.Requirement{
+			scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType),
+			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zone),
+			scheduling.NewRequirement(cloudprovider.ReservationIDLabel, corev1.NodeSelectorOpDoesNotExist),
+			scheduling.NewRequirement(v1.LabelCapacityReservationType, corev1.NodeSelectorOpDoesNotExist),
+			scheduling.NewRequirement(v1.LabelCapacityReservationInterruptible, corev1.NodeSelectorOpDoesNotExist),
+		}
+		if hasZoneID {
+			shared = append(shared, scheduling.NewRequirement(v1.LabelTopologyZoneID, corev1.NodeSelectorOpIn, zoneID))
+		}
+		rc.baseRequirements[key] = shared
+	}
+	reqs := make(scheduling.Requirements, len(shared))
+	for _, req := range shared {
+		reqs[req.Key] = req
+	}
+	return reqs
 }
 
 // capacityTypesKey is used as a map key for pre-computed capacity type hashes.

@@ -56,8 +56,9 @@ type OfferingResolver interface {
 // across every instance type and resolver. Passing it explicitly (rather than recomputing it
 // inside each resolver for every instance type) avoids redundant work.
 type ResolveContext struct {
-	ZoneInfo        []v1.ZoneInfo    // NodeClass zonal information
-	cacheKeyBuilder *cacheKeyBuilder // pre-computed NodeClass cache key components
+	ZoneInfo         []v1.ZoneInfo    // NodeClass zonal information
+	cacheKeyBuilder  *cacheKeyBuilder // pre-computed NodeClass cache key components
+	baseRequirements map[baseRequirementsKey][]*scheduling.Requirement
 }
 
 type NodeClass interface {

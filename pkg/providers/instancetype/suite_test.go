@@ -2762,6 +2762,24 @@ var _ = Describe("InstanceTypeProvider", func() {
 				}
 			}
 		})
+		It("should not leak requirements added to one offering into other instance types' offerings", func() {
+			instanceTypes, err := awsEnv.InstanceTypesProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(len(instanceTypes)).To(BeNumerically(">", 1))
+			first := instanceTypes[0].Offerings[0]
+			first.Requirements.Add(scheduling.NewRequirement(v1.LabelPlacementGroupID, corev1.NodeSelectorOpIn, "pg-test"))
+			var matched int
+			for _, it := range instanceTypes[1:] {
+				for _, o := range it.Offerings {
+					if o.Zone() != first.Zone() || o.CapacityType() != first.CapacityType() || o.ReservationID() != first.ReservationID() {
+						continue
+					}
+					matched++
+					Expect(o.Requirements.Has(v1.LabelPlacementGroupID)).To(BeFalse(), it.Name)
+				}
+			}
+			Expect(matched).To(BeNumerically(">", 0))
+		})
 	})
 	Context("Provider Cache", func() {
 		It("should return the same set of instance types from the cache when no changes are made", func() {
