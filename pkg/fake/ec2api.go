@@ -49,8 +49,7 @@ type CapacityPool struct {
 // EC2Behavior must be reset between tests otherwise tests will
 // pollute each other.
 type EC2Behavior struct {
-	DescribeCapacityReservationsOutput AtomicPtr[ec2.DescribeCapacityReservationsOutput]
-	// DescribeCapacityReservationsInputs records every DescribeCapacityReservations request.
+	DescribeCapacityReservationsOutput   AtomicPtr[ec2.DescribeCapacityReservationsOutput]
 	DescribeCapacityReservationsInputs   AtomicPtrSlice[ec2.DescribeCapacityReservationsInput]
 	DescribePlacementGroupsOutput        AtomicPtr[ec2.DescribePlacementGroupsOutput]
 	DescribeImagesOutput                 AtomicPtr[ec2.DescribeImagesOutput]
