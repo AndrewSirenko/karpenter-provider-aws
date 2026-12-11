@@ -50,7 +50,6 @@ type CapacityPool struct {
 // pollute each other.
 type EC2Behavior struct {
 	DescribeCapacityReservationsOutput   AtomicPtr[ec2.DescribeCapacityReservationsOutput]
-	DescribeCapacityReservationsInputs   AtomicPtrSlice[ec2.DescribeCapacityReservationsInput]
 	DescribePlacementGroupsOutput        AtomicPtr[ec2.DescribePlacementGroupsOutput]
 	DescribeImagesOutput                 AtomicPtr[ec2.DescribeImagesOutput]
 	DescribeLaunchTemplatesOutput        AtomicPtr[ec2.DescribeLaunchTemplatesOutput]
@@ -106,7 +105,6 @@ var DefaultSupportedUsageClasses = []ec2types.UsageClassType{ec2types.UsageClass
 // each other.
 func (e *EC2API) Reset() {
 	e.ModifyUnauthorizedInstances.Clear()
-	e.DescribeCapacityReservationsInputs.Reset()
 	e.DescribeImagesOutput.Reset()
 	e.DescribeLaunchTemplatesOutput.Reset()
 	e.DescribeInstanceTypesOutput.Reset()
@@ -482,7 +480,6 @@ func (e *EC2API) DescribePlacementGroups(_ context.Context, input *ec2.DescribeP
 }
 
 func (e *EC2API) DescribeCapacityReservations(ctx context.Context, input *ec2.DescribeCapacityReservationsInput, _ ...func(*ec2.Options)) (*ec2.DescribeCapacityReservationsOutput, error) {
-	e.DescribeCapacityReservationsInputs.Add(input)
 	if !e.NextError.IsNil() {
 		defer e.NextError.Reset()
 		return nil, e.NextError.Get()

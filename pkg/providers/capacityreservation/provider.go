@@ -82,8 +82,7 @@ func (p *DefaultProvider) List(ctx context.Context, selectorTerms ...v1.Capacity
 	defer p.Unlock()
 
 	var reservations []*ec2types.CapacityReservation
-	// Callers pass one term per NodeClaim, so the same reservation can appear many times; query each once.
-	queries := lo.UniqBy(QueriesFromSelectorTerms(selectorTerms...), func(q *Query) string { return q.CacheKey() })
+	queries := QueriesFromSelectorTerms(selectorTerms...)
 	reservations, queries = p.resolveCachedQueries(queries...)
 	if len(queries) == 0 {
 		return p.filterReservations(reservations), nil
