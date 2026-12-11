@@ -270,7 +270,7 @@ func (c *Controller) reconcileNodeClaim(ctx context.Context, p *pass, nc *karpv1
 	id, err := utils.ParseInstanceID(nc.Status.ProviderID)
 	if err != nil {
 		// Unlaunched NodeClaims don't hold slots: launches and migrations race for a free slot, first come first served.
-		return nil, nil
+		return nil, nil //nolint:nilerr
 	}
 	inst, ok := byID[id]
 	target := nc.Annotations[v1.AnnotationCapacityReservationMigrationTarget]
@@ -409,6 +409,8 @@ func (c *Controller) withinGrace(nc *karpv1.NodeClaim) bool {
 // that requires other labels and landed during the move keeps running, and a Warning event names it so the user or
 // descheduler can act. The NodePool still blocks, because labels its requirements reject would drift and replace the
 // node, which migration must never cause; the node stays labeled on-demand with a NotRelabeled event instead.
+//
+//nolint:gocyclo
 func (c *Controller) complete(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, id string, tracked bool) (bool, error) {
 	nodes, err := nodeclaimutils.AllNodesForNodeClaim(ctx, c.kubeClient, nc)
 	if err != nil {
@@ -523,6 +525,8 @@ func (c *Controller) finish(instanceID string, relabeled bool) {
 }
 
 // demote relabels a NodeClaim and its Nodes on-demand if they are labeled reserved.
+//
+//nolint:gocyclo
 func (c *Controller) demote(ctx context.Context, nc *karpv1.NodeClaim) error {
 	updated := false
 	if nc.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
