@@ -1229,10 +1229,40 @@ Size of the request batch per batcher
 
 ## Capacity Reservation Migration Metrics
 
+### `karpenter_capacity_reservation_migration_waiting`
+Number of eligible on-demand or orphaned nodes with a free slot in a compatible capacity reservation that weren't moved in the last pass, by reason. Each one is a paid reservation slot left idle while an on-demand node runs.
+- Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
+- Stability Level: ALPHA
+- Dimensions:
+  - `reason` — Why an eligible node with a free slot wasn't moved in the last pass.
+    - `paused_unauthorized` — Migration is paused because the controller role lacks ec2:ModifyInstanceCapacityReservationAttributes.
+    - `paused_disabled` — The Modify rate limit is set to 0.
+    - `stopped` — An earlier call in the pass was throttled or failed with an unknown outcome, so the pass stopped moving nodes.
+
+### `karpenter_capacity_reservation_migration_uncovered_oldest_seconds`
+Seconds since the Modify call for the longest-uncovered node labeled reserved, or 0.
+- Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
+- Stability Level: ALPHA
+
+### `karpenter_capacity_reservation_migration_uncovered`
+Number of nodes labeled reserved for a move that EC2 doesn't report covered yet.
+- Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
+- Stability Level: ALPHA
+
 ### `karpenter_capacity_reservation_migration_stalled`
 Number of pending nodes whose coverage has taken longer than 30 minutes.
 - Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
 - Stability Level: ALPHA
+
+### `karpenter_capacity_reservation_migration_permission_checks_total`
+Number of ModifyInstanceCapacityReservationAttributes dry runs made before relabeling a node, by result.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
+- Dimensions:
+  - `result` — The outcome of the ModifyInstanceCapacityReservationAttributes dry run.
+    - `authorized` — The controller role may call ModifyInstanceCapacityReservationAttributes.
+    - `unauthorized` — The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes; migration pauses for 10 minutes.
+    - `error` — Any other error; no node is moved in this pass.
 
 ### `karpenter_capacity_reservation_migration_pending`
 Number of nodes re-targeted at a capacity reservation that EC2 doesn't report covered yet.
@@ -1240,6 +1270,26 @@ Number of nodes re-targeted at a capacity reservation that EC2 doesn't report co
 - Stability Level: ALPHA
 - Dimensions:
   - `capacity_reservation_id` — The ID of the target capacity reservation.
+
+### `karpenter_capacity_reservation_migration_paused`
+1 when migration is paused, by reason, else 0.
+- Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
+- Stability Level: ALPHA
+- Dimensions:
+  - `reason` — Why migration is paused.
+    - `unauthorized` — The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes.
+    - `disabled` — The Modify rate limit is set to 0.
+
+### `karpenter_capacity_reservation_migration_label_reverted_total`
+Number of nodes labeled reserved for a move and then labeled on-demand again, by reason.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
+- Dimensions:
+  - `reason` — Why a node labeled reserved before its Modify call was labeled on-demand again.
+    - `pod_incompatible` — A pod that rejects the reservation landed on the node before the relabel.
+    - `modify_failed` — EC2 rejected the Modify call.
+    - `patch_failed` — Relabeling the Node or NodeClaim failed.
+    - `grace_expired` — EC2 didn't cover the node within the visibility grace after the call.
 
 ### `karpenter_capacity_reservation_migration_ineligible`
 Number of on-demand or orphaned nodes not migrated in the last pass, by reason.
@@ -1252,20 +1302,28 @@ Number of on-demand or orphaned nodes not migrated in the last pass, by reason.
     - `nodepool_incompatible` — The NodePool requirements don't allow the reserved labels.
     - `no_capacity` — Every compatible capacity reservation is full.
     - `no_compatible_cr` — No capacity reservation selected by the EC2NodeClass matches the instance.
+    - `standalone` — The NodeClaim has no NodePool.
+    - `empty` — The node is empty and consolidatable, so consolidation is about to remove it.
+
+### `karpenter_capacity_reservation_migration_flaps_total`
+Number of nodes relabeled reserved within 10 minutes of being relabeled on-demand.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
 
 ### `karpenter_capacity_reservation_migration_coverage_duration_seconds`
-Time from re-targeting a node at a capacity reservation to EC2 reporting it covered.
+Time from a free slot in a compatible capacity reservation being usable by a node to the node being covered. Moves Karpenter didn't make aren't observed.
 - Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
 - Stability Level: ALPHA
 
 ### `karpenter_capacity_reservation_migration_completed_total`
-Number of nodes relabeled reserved after EC2 reported them covered by the target capacity reservation.
+Number of nodes relabeled reserved after EC2 reported them covered by a capacity reservation.
 - Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: ALPHA
 - Dimensions:
   - `case` — Why the node is being migrated.
     - `on_demand` — An on-demand node with no capacity reservation target.
     - `orphaned` — A node whose targeted capacity reservation expired or was canceled.
+    - `adopted` — A node covered by a move Karpenter didn't make, or made before a restart.
 
 ### `karpenter_capacity_reservation_migration_attempts_total`
 Number of ModifyInstanceCapacityReservationAttributes calls made to move a running node into a capacity reservation.
@@ -1277,10 +1335,12 @@ Number of ModifyInstanceCapacityReservationAttributes calls made to move a runni
     - `client_error` — EC2 rejected the request, e.g. the transition or target is not allowed.
     - `unauthorized` — The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes.
     - `throttled` — EC2 throttled the request.
+    - `unknown` — A server error or timeout, after which EC2 may or may not have applied the change; a later DescribeInstances decides.
     - `error` — Any other error.
   - `case` — Why the node is being migrated.
     - `on_demand` — An on-demand node with no capacity reservation target.
     - `orphaned` — A node whose targeted capacity reservation expired or was canceled.
+    - `adopted` — A node covered by a move Karpenter didn't make, or made before a restart.
 
 ## Controller Runtime Metrics
 

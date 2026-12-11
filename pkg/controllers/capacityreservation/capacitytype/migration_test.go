@@ -916,7 +916,7 @@ var _ = Describe("Migration", func() {
 				ExpectSingletonReconciled(ctx, controller)
 				// The pass ends after the ambiguous call, so the second node isn't tried.
 				Expect(modifyCalls()).To(Equal(1))
-				ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 1, map[string]string{"result": "error", "case": "on_demand"})
+				ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 1, map[string]string{"result": "unknown", "case": "on_demand"})
 				ncs := &karpv1.NodeClaimList{}
 				Expect(env.Client.List(ctx, ncs)).To(Succeed())
 				tried := lo.Filter(ncs.Items, func(nc karpv1.NodeClaim, _ int) bool {

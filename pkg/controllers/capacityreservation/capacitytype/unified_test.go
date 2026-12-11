@@ -380,7 +380,7 @@ var _ = Describe("Unified reservation state", func() {
 			expectOnDemand(nc, node)
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.AnnotationCapacityReservationMigrationTarget))
 			Expect(recorder.Calls(capacitytype.EventReasonUnauthorized)).To(Equal(2))
-			ExpectMetricCounterValue(capacitytype.MigrationAttemptsTotal, 1, map[string]string{"result": "unauthorized", "case": "on_demand"})
+			ExpectMetricCounterValue(capacitytype.MigrationPermissionChecksTotal, 1, map[string]string{"result": "unauthorized"})
 
 			// Paused: no dry run either, until the 10 minutes are up.
 			for range 9 {

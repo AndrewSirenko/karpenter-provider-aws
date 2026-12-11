@@ -122,3 +122,24 @@ on an interval. These intervals are configurable (see the
 
 Increasing an interval reduces that call's steady-state rate proportionally — for example, changing an
 interval from `1m` to `5m` reduces that call's rate by roughly 5x.
+
+## Monitoring in-place capacity reservation migration
+
+With the `ReservedCapacityMigration` AWS feature gate, Karpenter moves running on-demand nodes into capacity
+reservations their `EC2NodeClass` selects. These metrics tell you whether that's working, and what it costs:
+
+| Question | Query |
+| --- | --- |
+| Are paid reservation slots sitting idle while on-demand nodes could use them? | `sum by (reason) (karpenter_capacity_reservation_migration_waiting)` |
+| Is migration paused, for example by a missing IAM permission? | `karpenter_capacity_reservation_migration_paused` |
+| How long do moves take, from a slot being usable to the node being covered? | `histogram_quantile(0.99, sum by (le) (rate(karpenter_capacity_reservation_migration_coverage_duration_seconds_bucket[1h])))` |
+| How many nodes are labeled `reserved` but not yet covered by EC2, and for how long? | `karpenter_capacity_reservation_migration_uncovered`, `karpenter_capacity_reservation_migration_uncovered_oldest_seconds` |
+| How often are labels reverted after a failed move, and why? | `sum by (reason) (increase(karpenter_capacity_reservation_migration_label_reverted_total[1h]))` |
+| Do nodes flap between `reserved` and `on-demand`? | `increase(karpenter_capacity_reservation_migration_flaps_total[1h])` |
+| Are `ModifyInstanceCapacityReservationAttributes` calls failing or throttled? | `sum by (result) (rate(karpenter_capacity_reservation_migration_attempts_total[5m]))` |
+| Why aren't nodes eligible? | `karpenter_capacity_reservation_migration_ineligible` |
+| How many `DescribeCapacityReservations` calls does Karpenter make? | `sum(rate(aws_sdk_go_request_total{service="EC2",action="DescribeCapacityReservations"}[5m]))` |
+
+A missing `ec2:ModifyInstanceCapacityReservationAttributes` permission also emits a Warning event,
+`CapacityReservationMigrationUnauthorized`, on the `EC2NodeClass` and the `NodeClaim`.
+
