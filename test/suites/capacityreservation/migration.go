@@ -246,11 +246,16 @@ func RegisterTests() bool {
 		// first seen labeled reserved in id.
 		watchLabels := func(node *corev1.Node, id string) func() time.Time {
 			GinkgoHelper()
-			instanceID := lo.FromPtr(Env.GetInstance(node.Name).InstanceId)
+			instance := Env.GetInstance(node.Name)
+			instanceID := lo.FromPtr(instance.InstanceId)
 			var mu sync.Mutex
 			var firstReserved, firstCovered time.Time
 			var violations []string
+			// Seed with the current coverage, so a reservation canceled right after this returns still counts as having covered it.
 			covering := sets.New[string]()
+			if cur := lo.FromPtr(instance.CapacityReservationId); cur != "" {
+				covering.Insert(cur)
+			}
 			stop := make(chan struct{})
 			done := make(chan struct{})
 			go func() {
