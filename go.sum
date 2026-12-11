@@ -36,6 +36,8 @@ github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.14 h1:yp9x98m1JqB3V/pQkfa+0uzyu9C
 github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.14/go.mod h1:OWqBN2lc37Pd1XDcBtl2l+vfgKrnfVM2vStOSCCI608=
 github.com/aws/aws-sdk-go-v2/service/arczonalshift v1.34.11 h1:lgSHLL28EMXzNhm8VDjAKelXYZVsS6rFuZRIcpUP4TQ=
 github.com/aws/aws-sdk-go-v2/service/arczonalshift v1.34.11/go.mod h1:SrLpwS+lMNquVX3PKAfQSCjNx6KEnb4Zk3eDdrFxgK8=
+github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.65.11 h1:PFO60WNnDgUqoTtsckn+qRUrzJxK+s51RRf6jsnQRbM=
+github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.65.11/go.mod h1:2kLg7cXYmk+T2A7ARvAU4CpV2ETwzJ6x+TGyIY+WQno=
 github.com/aws/aws-sdk-go-v2/service/ec2 v1.350.2 h1:JohP9To4S31937ChcN87LOGGHWcv/lQ8B96XKUbmV30=
 github.com/aws/aws-sdk-go-v2/service/ec2 v1.350.2/go.mod h1:JbB+shRXmk18Y4V+GnOzGWFkIjA8ZfGSgtPUgs4X+7E=
 github.com/aws/aws-sdk-go-v2/service/eks v1.105.8 h1:ShO1DFgzMTl9Pz+o31HQ2QllnQ7oNojKaiqhVaeJ19E=

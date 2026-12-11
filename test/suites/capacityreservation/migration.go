@@ -23,6 +23,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cloudtrail"
+	cloudtrailtypes "github.com/aws/aws-sdk-go-v2/service/cloudtrail/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -237,13 +240,100 @@ func RegisterTests() bool {
 			})
 		}
 
+		// watchLabels reads the node every second. Whenever it is labeled reserved, a DescribeInstances made right after
+		// must already show the instance covered by the reservation, because labels only follow EC2. It returns a
+		// function that stops watching, checks that, and returns when the node was first seen labeled reserved.
+		watchLabels := func(node *corev1.Node, id string) func() time.Time {
+			GinkgoHelper()
+			instanceID := lo.FromPtr(Env.GetInstance(node.Name).InstanceId)
+			var mu sync.Mutex
+			var firstReserved, firstCovered time.Time
+			var violations []string
+			stop := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(done)
+				for {
+					n := &corev1.Node{}
+					labelErr := Env.Client.Get(Env.Context, client.ObjectKeyFromObject(node), n)
+					now := time.Now()
+					out, ec2Err := Env.EC2API.DescribeInstances(Env.Context, &ec2.DescribeInstancesInput{InstanceIds: []string{instanceID}})
+					covered := ec2Err == nil && len(out.Reservations) == 1 && len(out.Reservations[0].Instances) == 1 &&
+						lo.FromPtr(out.Reservations[0].Instances[0].CapacityReservationId) == id
+					mu.Lock()
+					if covered && firstCovered.IsZero() {
+						firstCovered = now
+					}
+					if labelErr == nil && n.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
+						if firstReserved.IsZero() {
+							firstReserved = now
+						}
+						if ec2Err == nil && !covered {
+							violations = append(violations, fmt.Sprintf("%s labeled reserved in %q but EC2 doesn't report it covered by %s", now.Format(time.RFC3339), n.Labels[v1.LabelCapacityReservationID], id))
+						}
+					}
+					mu.Unlock()
+					select {
+					case <-stop:
+						return
+					case <-time.After(time.Second):
+					}
+				}
+			}()
+			return func() time.Time {
+				GinkgoHelper()
+				close(stop)
+				<-done
+				mu.Lock()
+				defer mu.Unlock()
+				By(fmt.Sprintf("first covered at %s, first labeled reserved at %s", firstCovered.Format(time.RFC3339), firstReserved.Format(time.RFC3339)))
+				Expect(violations).To(BeEmpty())
+				Expect(firstReserved).ToNot(BeZero())
+				Expect(firstCovered).ToNot(BeZero())
+				Expect(firstCovered).ToNot(BeTemporally(">", firstReserved))
+				return firstReserved
+			}
+		}
+		// expectModifyLoggedBefore checks that CloudTrail logged a successful Modify for the instance at or before t.
+		expectModifyLoggedBefore := func(node *corev1.Node, id string, since, t time.Time) {
+			GinkgoHelper()
+			instanceID := lo.FromPtr(Env.GetInstance(node.Name).InstanceId)
+			trail := cloudtrail.NewFromConfig(lo.Must(config.LoadDefaultConfig(Env.Context)))
+			// CloudTrail delivers events up to about 15 minutes late.
+			Eventually(func(g Gomega) {
+				out, err := trail.LookupEvents(Env.Context, &cloudtrail.LookupEventsInput{
+					LookupAttributes: []cloudtrailtypes.LookupAttribute{{AttributeKey: cloudtrailtypes.LookupAttributeKeyEventName, AttributeValue: lo.ToPtr("ModifyInstanceCapacityReservationAttributes")}},
+					StartTime:        lo.ToPtr(since.Add(-time.Minute)),
+				})
+				g.Expect(err).ToNot(HaveOccurred())
+				calls := lo.Filter(out.Events, func(e cloudtrailtypes.Event, _ int) bool {
+					ev := map[string]any{}
+					if json.Unmarshal([]byte(lo.FromPtr(e.CloudTrailEvent)), &ev) != nil || ev["errorCode"] != nil {
+						return false
+					}
+					raw := lo.FromPtr(e.CloudTrailEvent)
+					return strings.Contains(raw, instanceID) && strings.Contains(raw, id)
+				})
+				g.Expect(calls).ToNot(BeEmpty(), "no successful Modify for %s into %s in CloudTrail yet", instanceID, id)
+				first := lo.MinBy(calls, func(a, b cloudtrailtypes.Event) bool { return a.EventTime.Before(*b.EventTime) })
+				By(fmt.Sprintf("CloudTrail logged the Modify at %s", first.EventTime.Format(time.RFC3339)))
+				// CloudTrail event times are truncated to the second.
+				g.Expect(first.EventTime.Truncate(time.Second)).ToNot(BeTemporally(">", t))
+			}).WithTimeout(20 * time.Minute).WithPolling(30 * time.Second).Should(Succeed())
+		}
+
 		It("should move a running on-demand node into a reservation without replacing it", func() {
+			start := time.Now()
 			cr := createReservation()
 			node, pod := launchOnDemand(cr)
 
+			stopWatching := watchLabels(node, cr.ID)
 			selectReservation(cr.ID)
 			eventuallyReservedIn(node, cr.ID)
+			firstReserved := stopWatching()
 			expectSameNodeAndPod(node, pod)
+			expectModifyLoggedBefore(node, cr.ID, start, firstReserved)
 			instance := Env.GetInstance(node.Name)
 			Expect(lo.FromPtr(instance.CapacityReservationId)).To(Equal(cr.ID))
 			// The same shape EC2 reports for a reserved launch, so older releases still see the node as reserved.
@@ -259,9 +349,11 @@ func RegisterTests() bool {
 			next := Env.ExpectCapacityReservationCreatedIn(cr.InstanceType, cr.Zone, 1).ID
 			reservations = append(reservations, next)
 			selectReservation(next)
+			stopWatching := watchLabels(node, next)
 			_, err := Env.EC2API.CancelCapacityReservation(Env.Context, &ec2.CancelCapacityReservationInput{CapacityReservationId: lo.ToPtr(cr.ID)})
 			Expect(err).ToNot(HaveOccurred())
 			eventuallyReservedIn(node, next)
+			stopWatching()
 			expectSameNodeAndPod(node, pod)
 			Expect(lo.FromPtr(Env.GetInstance(node.Name).CapacityReservationId)).To(Equal(next))
 		})
@@ -273,6 +365,42 @@ func RegisterTests() bool {
 			selectReservation(cr.ID)
 			eventuallySelected(cr.ID)
 			consistentlyNotMoved(node, 3*time.Minute)
+		})
+		// Labels follow EC2, so a node that EC2 covers is relabeled reserved even when a pod on it requires on-demand,
+		// for example one that landed during a move. The pod keeps running and a Warning names it.
+		It("should relabel a covered node reserved and name the pods that require on-demand", Label("pod-quirk"), func() {
+			cr := createReservation()
+			node, pod := launchOnDemand(cr, corev1.NodeSelectorRequirement{
+				Key: karpv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpv1.CapacityTypeOnDemand},
+			})
+			nodeClaim := nodeClaimFor(node)
+			selectReservation(cr.ID)
+			eventuallySelected(cr.ID)
+			consistentlyNotMoved(node, time.Minute)
+
+			stopWatching := watchLabels(node, cr.ID)
+			By("moving the instance outside Karpenter, as a move whose pod landed during the call would end up")
+			_, err := Env.EC2API.ModifyInstanceCapacityReservationAttributes(Env.Context, &ec2.ModifyInstanceCapacityReservationAttributesInput{
+				InstanceId: Env.GetInstance(node.Name).InstanceId,
+				CapacityReservationSpecification: &ec2types.CapacityReservationSpecification{
+					CapacityReservationPreference: ec2types.CapacityReservationPreferenceCapacityReservationsOnly,
+					CapacityReservationTarget:     &ec2types.CapacityReservationTarget{CapacityReservationId: lo.ToPtr(cr.ID)},
+				},
+			})
+			Expect(err).ToNot(HaveOccurred())
+			eventuallyReservedIn(node, cr.ID)
+			stopWatching()
+			expectSameNodeAndPod(node, pod)
+			Eventually(func(g Gomega) {
+				events := &corev1.EventList{}
+				g.Expect(Env.Client.List(Env.Context, events)).To(Succeed())
+				g.Expect(lo.Filter(events.Items, func(e corev1.Event, _ int) bool {
+					return e.InvolvedObject.Kind == "NodeClaim" && e.InvolvedObject.Name == nodeClaim.Name && e.Type == corev1.EventTypeWarning &&
+						e.Reason == "CapacityReservationMigrationPodsRejectReserved" && strings.Contains(e.Message, pod.Namespace+"/"+pod.Name)
+				})).ToNot(BeEmpty())
+			}).WithTimeout(time.Minute).Should(Succeed())
+			consistentlyStaysReserved(node, cr.ID, 2*time.Minute)
+			expectSameNodeAndPod(node, pod)
 		})
 		It("should not move an on-demand node while its only reservation is full", Label("slots-full"), func() {
 			cr := createReservation()
@@ -528,7 +656,7 @@ func RegisterTests() bool {
 			nodeClaim := nodeClaimFor(node)
 			// IAM took about 150 s to deny the action in earlier runs.
 			time.Sleep(time.Until(removed.Add(150 * time.Second)))
-			// Labels go first on a move, so the Modify dry run must stop it before the node is ever labeled reserved.
+			// Without the permission the node must never be labeled reserved.
 			var mu sync.Mutex
 			seen := sets.New[string]()
 			stop := make(chan struct{})
