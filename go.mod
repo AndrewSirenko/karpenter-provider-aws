@@ -55,7 +55,7 @@ require (
 	sigs.k8s.io/yaml v1.6.0
 )
 
-require github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.65.11 // indirect
+require github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.65.11
 
 require (
 	cel.dev/expr v0.25.1 // indirect

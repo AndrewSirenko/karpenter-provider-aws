@@ -240,15 +240,17 @@ func RegisterTests() bool {
 			})
 		}
 
-		// watchLabels reads the node every second. Whenever it is labeled reserved, a DescribeInstances made right after
-		// must already show the instance covered by the reservation, because labels only follow EC2. It returns a
-		// function that stops watching, checks that, and returns when the node was first seen labeled reserved.
+		// watchLabels reads the node every second. Whenever it is labeled reserved in a reservation, EC2 must already have
+		// reported the instance covered by that reservation, because labels only follow EC2; a DescribeInstances made right
+		// after the read is the check. It returns a function that stops watching, checks that, and returns when the node was
+		// first seen labeled reserved in id.
 		watchLabels := func(node *corev1.Node, id string) func() time.Time {
 			GinkgoHelper()
 			instanceID := lo.FromPtr(Env.GetInstance(node.Name).InstanceId)
 			var mu sync.Mutex
 			var firstReserved, firstCovered time.Time
 			var violations []string
+			covering := sets.New[string]()
 			stop := make(chan struct{})
 			done := make(chan struct{})
 			go func() {
@@ -259,18 +261,25 @@ func RegisterTests() bool {
 					labelErr := Env.Client.Get(Env.Context, client.ObjectKeyFromObject(node), n)
 					now := time.Now()
 					out, ec2Err := Env.EC2API.DescribeInstances(Env.Context, &ec2.DescribeInstancesInput{InstanceIds: []string{instanceID}})
-					covered := ec2Err == nil && len(out.Reservations) == 1 && len(out.Reservations[0].Instances) == 1 &&
-						lo.FromPtr(out.Reservations[0].Instances[0].CapacityReservationId) == id
+					coveredBy := ""
+					if ec2Err == nil && len(out.Reservations) == 1 && len(out.Reservations[0].Instances) == 1 {
+						coveredBy = lo.FromPtr(out.Reservations[0].Instances[0].CapacityReservationId)
+					}
 					mu.Lock()
-					if covered && firstCovered.IsZero() {
+					if coveredBy != "" {
+						covering.Insert(coveredBy)
+					}
+					if coveredBy == id && firstCovered.IsZero() {
 						firstCovered = now
 					}
-					if labelErr == nil && n.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
-						if firstReserved.IsZero() {
+					labeled := n.Labels[v1.LabelCapacityReservationID]
+					if labelErr == nil && ec2Err == nil && n.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
+						if labeled == id && firstReserved.IsZero() {
 							firstReserved = now
 						}
-						if ec2Err == nil && !covered {
-							violations = append(violations, fmt.Sprintf("%s labeled reserved in %q but EC2 doesn't report it covered by %s", now.Format(time.RFC3339), n.Labels[v1.LabelCapacityReservationID], id))
+						// A reservation that covered the node before may have just been canceled; demotion catches up.
+						if !covering.Has(labeled) {
+							violations = append(violations, fmt.Sprintf("%s labeled reserved in %q but EC2 covers it by %q and never reported %q", now.Format(time.RFC3339), labeled, coveredBy, labeled))
 						}
 					}
 					mu.Unlock()
