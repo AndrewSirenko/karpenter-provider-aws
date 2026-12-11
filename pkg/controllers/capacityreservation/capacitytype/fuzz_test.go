@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/events"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
@@ -336,8 +337,8 @@ func (w *fuzzWorld) reconcile() {
 	w.expectHonestLabels()
 }
 
-// expectHonestLabels checks that after a pass every NodeClaim and Node labeled reserved is covered by that reservation
-// or has a move to it pending for less than the visibility grace, and that no node running a pod that requires on-demand is labeled reserved.
+// expectHonestLabels checks that after a pass every NodeClaim and Node labeled reserved is covered by that reservation,
+// and that no node running a pod that requires on-demand is labeled reserved.
 func (w *fuzzWorld) expectHonestLabels() {
 	GinkgoHelper()
 	for _, nc := range w.nodeClaims() {
@@ -348,17 +349,21 @@ func (w *fuzzWorld) expectHonestLabels() {
 		node, err := nodeForClaim(nc)
 		Expect(err).ToNot(HaveOccurred(), w.why())
 		for kind, labels := range map[string]map[string]string{"NodeClaim": nc.Labels, "Node": node.Labels} {
-			if labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved && labels[corecloudprovider.ReservationIDLabel] != covering {
-				// Labels go first, so a move may be labeled before EC2 covers it, for at most the visibility grace.
-				requestedAt, err := time.Parse(time.RFC3339, nc.Annotations[v1.AnnotationCapacityReservationMigrationRequestedAt])
-				pending := nc.Annotations[v1.AnnotationCapacityReservationMigrationTarget] == labels[corecloudprovider.ReservationIDLabel] &&
-					err == nil && awsEnv.Clock.Since(requestedAt) < 5*time.Minute
-				Expect(pending).To(BeTrue(), "%s %s labeled reserved in %s but EC2 covers it with %q and no move to it is pending\n%s", kind, nc.Name, labels[corecloudprovider.ReservationIDLabel], covering, w.why())
+			if labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
+				Expect(labels[corecloudprovider.ReservationIDLabel]).To(Equal(covering), "%s %s labeled reserved but EC2 covers it with %q\n%s", kind, nc.Name, covering, w.why())
 			}
 		}
 		Expect(node.Labels[karpv1.CapacityTypeLabelKey]).To(Equal(nc.Labels[karpv1.CapacityTypeLabelKey]), "Node and NodeClaim %s disagree\n%s", nc.Name, w.why())
-		if w.pinned.Has(node.Name) {
-			Expect(node.Labels[karpv1.CapacityTypeLabelKey]).To(Equal(karpv1.CapacityTypeOnDemand), "node %s runs a pod requiring on-demand\n%s", node.Name, w.why())
+		if w.pinned.Has(node.Name) && node.Labels[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
+			// Labels follow EC2, so a pod that requires on-demand and landed during a move can end up on a reserved node;
+			// the customer must then be told which pods.
+			warned := false
+			recorder.ForEachEvent(func(e events.Event) {
+				if e.Reason == capacitytype.EventReasonPodsRejectReserved && e.InvolvedObject.(*karpv1.NodeClaim).Name == nc.Name {
+					warned = true
+				}
+			})
+			Expect(warned).To(BeTrue(), "node %s runs a pod requiring on-demand, is labeled reserved, and no warning names the pod\n%s", node.Name, w.why())
 		}
 	}
 }

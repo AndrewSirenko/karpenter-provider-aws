@@ -76,7 +76,7 @@ func Options(overrides ...OptionsFields) *options.Options {
 		SubnetRefreshInterval:              lo.FromPtrOr(opts.SubnetRefreshInterval, time.Minute),
 		SecurityGroupRefreshInterval:       lo.FromPtrOr(opts.SecurityGroupRefreshInterval, time.Minute),
 		CapacityReservationRefreshInterval: lo.FromPtrOr(opts.CapacityReservationRefreshInterval, time.Minute),
-		CapacityReservationMigrationMaxModifyPerSecond: lo.FromPtrOr(opts.CapacityReservationMigrationMaxModifyPerSecond, 10),
+		CapacityReservationMigrationMaxModifyPerSecond: lo.FromPtrOr(opts.CapacityReservationMigrationMaxModifyPerSecond, 5),
 		EnableZonalShift: lo.FromPtrOr(opts.EnableZonalShift, false),
 		FeatureGates: options.FeatureGates{
 			NodeClassCEL:              lo.FromPtrOr(opts.FeatureGates.NodeClassCEL, false),

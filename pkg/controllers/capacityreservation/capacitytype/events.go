@@ -16,6 +16,7 @@ package capacitytype
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,12 +26,13 @@ import (
 )
 
 const (
-	EventReasonStarted      = "CapacityReservationMigrationStarted"
-	EventReasonCompleted    = "CapacityReservationMigrationCompleted"
-	EventReasonFailed       = "CapacityReservationMigrationFailed"
-	EventReasonStalled      = "CapacityReservationMigrationStalled"
-	EventReasonNotRelabeled = "CapacityReservationMigrationNotRelabeled"
-	EventReasonUnauthorized = "CapacityReservationMigrationUnauthorized"
+	EventReasonStarted            = "CapacityReservationMigrationStarted"
+	EventReasonCompleted          = "CapacityReservationMigrationCompleted"
+	EventReasonFailed             = "CapacityReservationMigrationFailed"
+	EventReasonStalled            = "CapacityReservationMigrationStalled"
+	EventReasonNotRelabeled       = "CapacityReservationMigrationNotRelabeled"
+	EventReasonUnauthorized       = "CapacityReservationMigrationUnauthorized"
+	EventReasonPodsRejectReserved = "CapacityReservationMigrationPodsRejectReserved"
 )
 
 func startedEvent(nc *karpv1.NodeClaim, reservationID string) events.Event {
@@ -80,6 +82,18 @@ func notRelabeledEvent(nc *karpv1.NodeClaim, reservationID, reason string) event
 		Type:           corev1.EventTypeWarning,
 		Reason:         EventReasonNotRelabeled,
 		Message:        fmt.Sprintf("Instance is covered by capacity reservation %s but left labeled on-demand: %s", reservationID, reason),
+		DedupeValues:   []string{string(nc.UID), reservationID},
+	}
+}
+
+// podsRejectReservedEvent names pods that landed during a move and require labels the reserved node no longer has. The
+// node is relabeled anyway, because the labels follow EC2 coverage, so the user or descheduler can reschedule them.
+func podsRejectReservedEvent(nc *karpv1.NodeClaim, reservationID string, pods []string) events.Event {
+	return events.Event{
+		InvolvedObject: nc,
+		Type:           corev1.EventTypeWarning,
+		Reason:         EventReasonPodsRejectReserved,
+		Message:        fmt.Sprintf("Relabeled reserved in capacity reservation %s, but these pods require other labels: %s", reservationID, strings.Join(pods, ", ")),
 		DedupeValues:   []string{string(nc.UID), reservationID},
 	}
 }

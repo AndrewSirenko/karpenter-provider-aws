@@ -20,9 +20,6 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	"github.com/aws/karpenter-provider-aws/pkg/controllers/capacityreservation/capacitytype"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
@@ -65,71 +62,22 @@ var _ = Describe("Metrics", func() {
 		})
 	})
 
-	Context("Label reverts", func() {
-		It("should count a revert after EC2 rejects the Modify call", func() {
-			cr := reservation("cr-1", 1)
-			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			makeNode()
-			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidParameterCombination", Fault: smithy.FaultClient}, fake.MaxCalls(1))
-			ExpectSingletonReconciled(ctx, controller)
-			ExpectMetricCounterValue(capacitytype.MigrationLabelRevertedTotal, 1, map[string]string{"reason": "modify_failed"})
-		})
-		It("should count a revert when a pod that rejects the reservation lands before the relabel", func() {
-			cr := reservation("cr-1", 2)
-			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			_, node, _ := makeNode()
-			rec := &labelRecorder{Client: env.Client, after: func(obj client.Object) {
-				if _, ok := obj.(*karpv1.NodeClaim); ok && obj.GetLabels()[karpv1.CapacityTypeLabelKey] == karpv1.CapacityTypeReserved {
-					ExpectApplied(ctx, env.Client, coretest.Pod(coretest.PodOptions{NodeName: node.Name, NodeSelector: map[string]string{karpv1.CapacityTypeLabelKey: karpv1.CapacityTypeOnDemand}}))
-				}
-			}}
-			ExpectSingletonReconciled(ctx, newController(rec))
-			ExpectMetricCounterValue(capacitytype.MigrationLabelRevertedTotal, 1, map[string]string{"reason": "pod_incompatible"})
-		})
-		It("should count a revert when EC2 doesn't cover the node within the visibility grace", func() {
-			cr := reservation("cr-1", 2)
-			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			makeNode()
-			ExpectSingletonReconciled(ctx, controller)
-			awsEnv.Clock.Step(6 * time.Minute)
-			ExpectSingletonReconciled(ctx, controller)
-			ExpectMetricCounterValue(capacitytype.MigrationLabelRevertedTotal, 1, map[string]string{"reason": "grace_expired"})
-		})
-	})
-
-	Context("Uncovered nodes", func() {
-		It("should count nodes labeled reserved that EC2 doesn't cover yet, and how long the oldest has waited", func() {
-			cr := reservation("cr-1", 2)
-			setReservations([]ec2types.CapacityReservation{cr}, cr)
-			_, _, id := makeNode()
-			ExpectSingletonReconciled(ctx, controller)
-			ExpectMetricGaugeValue(capacitytype.MigrationUncovered, 1, map[string]string{})
-			awsEnv.Clock.Step(2 * time.Minute)
-			ExpectSingletonReconciled(ctx, controller)
-			ExpectMetricGaugeValue(capacitytype.MigrationUncovered, 1, map[string]string{})
-			m, ok := FindMetricWithLabelValues("karpenter_capacity_reservation_migration_uncovered_oldest_seconds", map[string]string{})
-			Expect(ok).To(BeTrue())
-			Expect(m.GetGauge().GetValue()).To(BeNumerically(">=", 120))
-			cover(id)
-			ExpectSingletonReconciled(ctx, controller)
-			ExpectMetricGaugeValue(capacitytype.MigrationUncovered, 0, map[string]string{})
-			ExpectMetricGaugeValue(capacitytype.MigrationUncoveredOldestSeconds, 0, map[string]string{})
-		})
-	})
-
 	Context("Paused and waiting", func() {
 		It("should report the pause and the idle slots while the controller role can't call Modify", func() {
 			cr := reservation("cr-1", 5)
 			setReservations([]ec2types.CapacityReservation{cr}, cr)
+			// Three denied instances in one pass pause every move.
+			makeNode()
 			makeNode()
 			makeNode()
 			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Fault: smithy.FaultClient}, fake.MaxCalls(0))
 			ExpectSingletonReconciled(ctx, controller)
 			ExpectMetricGaugeValue(capacitytype.MigrationPaused, 1, map[string]string{"reason": "unauthorized"})
-			ExpectMetricGaugeValue(capacitytype.MigrationWaiting, 2, map[string]string{"reason": "paused_unauthorized"})
+			// The third denial paused the pass; the first two were still being tried.
+			ExpectMetricGaugeValue(capacitytype.MigrationWaiting, 1, map[string]string{"reason": "paused_unauthorized"})
 			awsEnv.Clock.Step(time.Minute)
 			ExpectSingletonReconciled(ctx, controller)
-			ExpectMetricGaugeValue(capacitytype.MigrationWaiting, 2, map[string]string{"reason": "paused_unauthorized"})
+			ExpectMetricGaugeValue(capacitytype.MigrationWaiting, 3, map[string]string{"reason": "paused_unauthorized"})
 			Expect(modifyCalls()).To(Equal(0))
 
 			awsEnv.EC2API.ModifyInstanceCapacityReservationAttributesDryRunBehavior.Error.Reset()
@@ -172,6 +120,7 @@ var _ = Describe("Metrics", func() {
 			expectOnDemand(nc, node)
 			awsEnv.Clock.Step(time.Minute)
 			setReservations([]ec2types.CapacityReservation{cr2}, cr2)
+			awsEnv.EC2API.ModifyInstanceCapacityReservationCoverage.Store(true)
 			ExpectSingletonReconciled(ctx, controller)
 			ExpectMetricCounterValue(capacitytype.MigrationFlapsTotal, 1, map[string]string{})
 		})

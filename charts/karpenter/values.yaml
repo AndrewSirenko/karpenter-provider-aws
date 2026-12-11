@@ -250,7 +250,7 @@ settings:
   # -- The maximum number of ModifyInstanceCapacityReservationAttributes API calls per second used to move running nodes into
   # capacity reservations. Lowering it reduces mutating EC2 API calls at the cost of moving large fleets more slowly. 0 pauses migration.
   # Only used with the reservedCapacityMigration AWS feature gate.
-  capacityReservationMigrationMaxModifyPerSecond: 10
+  capacityReservationMigrationMaxModifyPerSecond: 5
   # -- Feature Gate configuration values. Feature Gates will follow the same graduation process and requirements as feature gates
   # in Kubernetes. More information here https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#feature-gates-for-alpha-or-beta-features.
   featureGates:

@@ -100,7 +100,6 @@ var _ = BeforeEach(func() {
 	capacitytype.MigrationIneligible.Reset()
 	capacitytype.MigrationCompletedTotal.Reset()
 	capacitytype.MigrationPermissionChecksTotal.Reset()
-	capacitytype.MigrationLabelRevertedTotal.Reset()
 	capacitytype.MigrationFlapsTotal.Reset()
 	controller = newController(env.Client)
 	nodeClass = test.EC2NodeClass()

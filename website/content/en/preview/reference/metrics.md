@@ -1239,23 +1239,13 @@ Number of eligible on-demand or orphaned nodes with a free slot in a compatible 
     - `paused_disabled` — The Modify rate limit is set to 0.
     - `stopped` — An earlier call in the pass was throttled or failed with an unknown outcome, so the pass stopped moving nodes.
 
-### `karpenter_capacity_reservation_migration_uncovered_oldest_seconds`
-Seconds since the Modify call for the longest-uncovered node labeled reserved, or 0.
-- Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
-- Stability Level: ALPHA
-
-### `karpenter_capacity_reservation_migration_uncovered`
-Number of nodes labeled reserved for a move that EC2 doesn't report covered yet.
-- Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
-- Stability Level: ALPHA
-
 ### `karpenter_capacity_reservation_migration_stalled`
 Number of pending nodes whose coverage has taken longer than 30 minutes.
 - Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
 - Stability Level: ALPHA
 
 ### `karpenter_capacity_reservation_migration_permission_checks_total`
-Number of ModifyInstanceCapacityReservationAttributes dry runs made before relabeling a node, by result.
+Number of ModifyInstanceCapacityReservationAttributes dry runs made before re-targeting a node, by result.
 - Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: ALPHA
 - Dimensions:
@@ -1279,17 +1269,6 @@ Number of nodes re-targeted at a capacity reservation that EC2 doesn't report co
   - `reason` — Why migration is paused.
     - `unauthorized` — The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes.
     - `disabled` — The Modify rate limit is set to 0.
-
-### `karpenter_capacity_reservation_migration_label_reverted_total`
-Number of nodes labeled reserved for a move and then labeled on-demand again, by reason.
-- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
-- Stability Level: ALPHA
-- Dimensions:
-  - `reason` — Why a node labeled reserved before its Modify call was labeled on-demand again.
-    - `pod_incompatible` — A pod that rejects the reservation landed on the node before the relabel.
-    - `modify_failed` — EC2 rejected the Modify call.
-    - `patch_failed` — Relabeling the Node or NodeClaim failed.
-    - `grace_expired` — EC2 didn't cover the node within the visibility grace after the call.
 
 ### `karpenter_capacity_reservation_migration_ineligible`
 Number of on-demand or orphaned nodes not migrated in the last pass, by reason.

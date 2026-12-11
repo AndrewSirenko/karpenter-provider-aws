@@ -137,7 +137,7 @@ var _ = Describe("Options", func() {
 		err := opts.Parse(fs, "--cluster-name", "test-cluster")
 		Expect(err).ToNot(HaveOccurred())
 		Expect(opts.CapacityReservationRefreshInterval).To(Equal(time.Minute))
-		Expect(opts.CapacityReservationMigrationMaxModifyPerSecond).To(Equal(10))
+		Expect(opts.CapacityReservationMigrationMaxModifyPerSecond).To(Equal(5))
 	})
 
 	It("should correctly use default ami-refresh-interval when not specified", func() {

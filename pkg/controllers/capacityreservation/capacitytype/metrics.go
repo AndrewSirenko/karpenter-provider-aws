@@ -35,11 +35,6 @@ const (
 	permissionUnauthorized = "unauthorized"
 	permissionError        = "error"
 
-	revertPodIncompatible = "pod_incompatible"
-	revertModifyFailed    = "modify_failed"
-	revertPatchFailed     = "patch_failed"
-	revertGraceExpired    = "grace_expired"
-
 	pausedUnauthorized = "unauthorized"
 	pausedDisabled     = "disabled"
 
@@ -107,16 +102,6 @@ var (
 			{Name: permissionAuthorized, Help: "The controller role may call ModifyInstanceCapacityReservationAttributes."},
 			{Name: permissionUnauthorized, Help: "The controller role lacks ec2:ModifyInstanceCapacityReservationAttributes; migration pauses for 10 minutes."},
 			{Name: permissionError, Help: "Any other error; no node is moved in this pass."},
-		},
-	}
-	revertLabel = opmetrics.Label{
-		Name: metrics.ReasonLabel,
-		Help: "Why a node labeled reserved before its Modify call was labeled on-demand again.",
-		Values: []opmetrics.Value{
-			{Name: revertPodIncompatible, Help: "A pod that rejects the reservation landed on the node before the relabel."},
-			{Name: revertModifyFailed, Help: "EC2 rejected the Modify call."},
-			{Name: revertPatchFailed, Help: "Relabeling the Node or NodeClaim failed."},
-			{Name: revertGraceExpired, Help: "EC2 didn't cover the node within the visibility grace after the call."},
 		},
 	}
 	pausedLabel = opmetrics.Label{
@@ -210,20 +195,9 @@ var (
 			Namespace: metrics.Namespace,
 			Subsystem: subsystem,
 			Name:      "permission_checks_total",
-			Help:      "Number of ModifyInstanceCapacityReservationAttributes dry runs made before relabeling a node, by result.",
+			Help:      "Number of ModifyInstanceCapacityReservationAttributes dry runs made before re-targeting a node, by result.",
 		},
 		[]opmetrics.Label{permissionLabel},
-		opmetrics.Alpha,
-	)
-	MigrationLabelRevertedTotal = opmetrics.NewPrometheusCounter(
-		crmetrics.Registry,
-		prometheus.CounterOpts{
-			Namespace: metrics.Namespace,
-			Subsystem: subsystem,
-			Name:      "label_reverted_total",
-			Help:      "Number of nodes labeled reserved for a move and then labeled on-demand again, by reason.",
-		},
-		[]opmetrics.Label{revertLabel},
 		opmetrics.Alpha,
 	)
 	MigrationFlapsTotal = opmetrics.NewPrometheusCounter(
@@ -233,28 +207,6 @@ var (
 			Subsystem: subsystem,
 			Name:      "flaps_total",
 			Help:      "Number of nodes relabeled reserved within 10 minutes of being relabeled on-demand.",
-		},
-		[]opmetrics.Label{},
-		opmetrics.Alpha,
-	)
-	MigrationUncovered = opmetrics.NewPrometheusGauge(
-		crmetrics.Registry,
-		prometheus.GaugeOpts{
-			Namespace: metrics.Namespace,
-			Subsystem: subsystem,
-			Name:      "uncovered",
-			Help:      "Number of nodes labeled reserved for a move that EC2 doesn't report covered yet.",
-		},
-		[]opmetrics.Label{},
-		opmetrics.Alpha,
-	)
-	MigrationUncoveredOldestSeconds = opmetrics.NewPrometheusGauge(
-		crmetrics.Registry,
-		prometheus.GaugeOpts{
-			Namespace: metrics.Namespace,
-			Subsystem: subsystem,
-			Name:      "uncovered_oldest_seconds",
-			Help:      "Seconds since the Modify call for the longest-uncovered node labeled reserved, or 0.",
 		},
 		[]opmetrics.Label{},
 		opmetrics.Alpha,
