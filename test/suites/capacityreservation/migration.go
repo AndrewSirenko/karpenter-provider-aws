@@ -668,8 +668,8 @@ func RegisterTests() bool {
 			cr := createReservation()
 			node, _ := launchOnDemand(cr)
 			nodeClaim := nodeClaimFor(node)
-			// IAM took about 150 s to deny the action in earlier runs.
-			time.Sleep(time.Until(removed.Add(150 * time.Second)))
+			// IAM took about 150 s to deny the action in earlier runs, and 220 s in one.
+			time.Sleep(time.Until(removed.Add(300 * time.Second)))
 			// Without the permission the node must never be labeled reserved.
 			var mu sync.Mutex
 			seen := sets.New[string]()
