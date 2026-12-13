@@ -471,6 +471,40 @@ var _ = Describe("Migration", func() {
 			Expect(modifyCalls()).To(Equal(1))
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-1"))
 		})
+		// Another cluster sharing cr-1 took the slot between this cluster's read and its Modify.
+		queueBehindFull := func(otherAvailable int32) (*karpv1.NodeClaim, *corev1.Node, string) {
+			GinkgoHelper()
+			cr1 := reservation("cr-1", 1)
+			setReservations([]ec2types.CapacityReservation{cr1}, cr1)
+			nc, node, id := makeNode()
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(1))
+			full, cr2 := reservation("cr-1", 0), reservation("cr-2", otherAvailable)
+			setReservations([]ec2types.CapacityReservation{full, cr2}, full, cr2)
+			return nc, node, id
+		}
+		It("should re-target a move queued in a full reservation at another one with a free slot once the grace ends", func() {
+			nc, node, id := queueBehindFull(1)
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(1))
+			awsEnv.Clock.Step(6 * time.Minute)
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(2))
+			Expect(*ec2Instance(id).CapacityReservationSpecification.CapacityReservationTarget.CapacityReservationId).To(Equal("cr-2"))
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-2"))
+			expectOnDemand(nc, node)
+			cover(id)
+			ExpectSingletonReconciled(ctx, controller)
+			expectReserved(nc, node, "cr-2")
+		})
+		It("should keep a queued move waiting in its reservation when no other one has a free slot", func() {
+			nc, _, id := queueBehindFull(0)
+			awsEnv.Clock.Step(6 * time.Minute)
+			ExpectSingletonReconciled(ctx, controller)
+			Expect(modifyCalls()).To(Equal(1))
+			Expect(*ec2Instance(id).CapacityReservationSpecification.CapacityReservationTarget.CapacityReservationId).To(Equal("cr-1"))
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKeyWithValue(v1.AnnotationCapacityReservationMigrationTarget, "cr-1"))
+		})
 	})
 
 	Context("Eligibility", func() {

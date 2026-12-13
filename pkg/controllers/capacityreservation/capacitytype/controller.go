@@ -295,8 +295,18 @@ func (c *Controller) reconcileNodeClaim(ctx context.Context, p *pass, nc *karpv1
 	// EC2 doesn't cover the instance as reserved, so it must not stay labeled reserved past this pass.
 	if target != "" {
 		pending, err := c.reconcilePending(ctx, p, nc, inst, target, migrating)
-		if err != nil || pending {
+		if err != nil {
 			return nil, multierr.Combine(err, c.demote(ctx, nc))
+		}
+		if pending {
+			// A move that lost its slot, for example to another cluster sharing the reservation, would otherwise wait in
+			// a full target for as long as it stays full. Offer it to another reservation with a free slot instead.
+			full, err := c.queuedBehindFull(ctx, p, nc, target)
+			var cand *candidate
+			if err == nil && full {
+				cand, err = c.eligible(ctx, p, nc, inst, false, true)
+			}
+			return cand, multierr.Combine(err, c.demote(ctx, nc))
 		}
 	} else if err := c.holdUncovered(ctx, p, inst); err != nil {
 		return nil, multierr.Combine(err, c.demote(ctx, nc))
@@ -305,7 +315,7 @@ func (c *Controller) reconcileNodeClaim(ctx context.Context, p *pass, nc *karpv1
 	var cand *candidate
 	if migrating {
 		// Paused candidates are still found, so the waiting gauge shows the slots left idle; migrate doesn't move them.
-		cand, err = c.eligible(ctx, p, nc, inst, reserved)
+		cand, err = c.eligible(ctx, p, nc, inst, reserved, false)
 	}
 	if cand != nil && reserved {
 		// Re-target in this pass instead of demoting first; migrate demotes it if the move doesn't cover it.
@@ -584,10 +594,11 @@ func reservedLabels(reservationID string) map[string]string {
 }
 
 // eligible returns the NodeClaim as a migration candidate with the reservations it could be re-targeted at, ignoring
-// capacity and pods, or nil if it can't move.
+// capacity and pods, or nil if it can't move. A queued instance targets a live reservation that EC2 reports full; it
+// may only move to another reservation.
 //
 //nolint:gocyclo
-func (c *Controller) eligible(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, reserved bool) (*candidate, error) {
+func (c *Controller) eligible(ctx context.Context, p *pass, nc *karpv1.NodeClaim, inst *instance.Instance, reserved, queued bool) (*candidate, error) {
 	if !reserved && nc.Labels[karpv1.CapacityTypeLabelKey] != karpv1.CapacityTypeOnDemand {
 		return nil, nil
 	}
@@ -615,10 +626,10 @@ func (c *Controller) eligible(ctx context.Context, p *pass, nc *karpv1.NodeClaim
 		migrationCase = caseOnDemand
 	case state.TargetID != "":
 		active, err := c.isActive(ctx, p, state.TargetID)
-		if err != nil || active {
+		if err != nil || (active && !queued) {
 			return nil, err
 		}
-		migrationCase = caseOrphaned
+		migrationCase = lo.Ternary(active, caseOnDemand, caseOrphaned)
 	case state.Preference == ec2types.CapacityReservationPreferenceOpen:
 		p.ineligible[reasonPreferenceOpen]++
 		return nil, nil
@@ -760,14 +771,9 @@ func (c *Controller) filterCompatible(ctx context.Context, p *pass, nc *karpv1.N
 //
 //nolint:gocyclo
 func (c *Controller) compatibleReservations(ctx context.Context, p *pass, nodeClass *v1.EC2NodeClass, inst *instance.Instance, source string) ([]string, error) {
-	raw, ok := p.raw[nodeClass.Name]
-	if !ok {
-		reservations, err := c.crProvider.List(ctx, nodeClass.Spec.CapacityReservationSelectorTerms...)
-		if err != nil {
-			return nil, fmt.Errorf("listing capacity reservations, %w", err)
-		}
-		raw = lo.KeyBy(reservations, func(r *ec2types.CapacityReservation) string { return lo.FromPtr(r.CapacityReservationId) })
-		p.raw[nodeClass.Name] = raw
+	raw, err := c.rawReservations(ctx, p, nodeClass)
+	if err != nil {
+		return nil, err
 	}
 	// An unknown platform could pick a reservation EC2 won't match, and the move can't be undone.
 	if inst.CapacityReservationState.Platform == "" {
@@ -794,6 +800,38 @@ func (c *Controller) compatibleReservations(ctx context.Context, p *pass, nodeCl
 		}
 		return cr.ID, true
 	}), nil
+}
+
+// rawReservations returns the EC2 view of the reservations the EC2NodeClass selects, once per pass.
+func (c *Controller) rawReservations(ctx context.Context, p *pass, nodeClass *v1.EC2NodeClass) (map[string]*ec2types.CapacityReservation, error) {
+	if raw, ok := p.raw[nodeClass.Name]; ok {
+		return raw, nil
+	}
+	reservations, err := c.crProvider.List(ctx, nodeClass.Spec.CapacityReservationSelectorTerms...)
+	if err != nil {
+		return nil, fmt.Errorf("listing capacity reservations, %w", err)
+	}
+	raw := lo.KeyBy(reservations, func(r *ec2types.CapacityReservation) string { return lo.FromPtr(r.CapacityReservationId) })
+	p.raw[nodeClass.Name] = raw
+	return raw, nil
+}
+
+// queuedBehindFull reports whether a move past the visibility grace is still uncovered because EC2 reports its target
+// full. It reads EC2's count rather than the ledger, which also counts this instance's own hold.
+func (c *Controller) queuedBehindFull(ctx context.Context, p *pass, nc *karpv1.NodeClaim, target string) (bool, error) {
+	if c.withinGrace(nc) {
+		return false, nil
+	}
+	nodeClass, err := c.nodeClass(ctx, p, nc)
+	if err != nil || nodeClass == nil {
+		return false, err
+	}
+	raw, err := c.rawReservations(ctx, p, nodeClass)
+	if err != nil {
+		return false, err
+	}
+	r, ok := raw[target]
+	return ok && lo.FromPtr(r.AvailableInstanceCount) <= 0, nil
 }
 
 // migrate re-targets candidates at a reservation with a free slot, then checks coverage and relabels the covered ones in
