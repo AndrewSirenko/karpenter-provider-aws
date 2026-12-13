@@ -20,6 +20,7 @@ import (
 	"github.com/awslabs/operatorpkg/controller"
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/patrickmn/go-cache"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
@@ -112,7 +113,7 @@ func NewControllers(
 		ssminvalidation.NewController(ssmCache, amiProvider),
 		status.NewController[*v1.EC2NodeClass](kubeClient, mgr.GetEventRecorderFor("karpenter")), //nolint:staticcheck // SA1019: will be replaced by mgr.GetEventRecorder once operatorpkg is updated
 		controllersversion.NewController(versionProvider, versionProvider.UpdateVersionWithValidation),
-		crcapacitytype.NewController(kubeClient, cloudProvider),
+		crcapacitytype.NewController(clk, kubeClient, cloudProvider, instanceProvider, capacityReservationProvider, recorder),
 		crexpiration.NewController(clk, kubeClient, cloudProvider, capacityReservationProvider),
 		metrics.NewController(kubeClient, cloudProvider),
 		arczonalshiftcontroller.NewController(kubeClient, recorder, zonalshiftProvider),
@@ -126,6 +127,9 @@ func NewControllers(
 	// The legacy node repair controller has no EC2StatusReady policy, so status check failures stay on interruption.
 	if coreoptions.FromContext(ctx).FeatureGates.NodeRepair && !coreoptions.FromContext(ctx).LegacyNodeRepair {
 		controllers = append(controllers, instancestatuscontroller.NewController(kubeClient, clk, cloudProvider, instanceStatusProvider))
+	}
+	if options.FromContext(ctx).FeatureGates.ReservedCapacityMigration && !crcapacitytype.MigrationEnabled(ctx) {
+		log.FromContext(ctx).Info("ReservedCapacityMigration requires the ReservedCapacity feature gate, not migrating nodes into capacity reservations")
 	}
 	if options.FromContext(ctx).InterruptionQueue != "" {
 		sqsAPI := servicesqs.NewFromConfig(cfg)

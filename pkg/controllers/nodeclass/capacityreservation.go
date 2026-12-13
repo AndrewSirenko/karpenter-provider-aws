@@ -31,10 +31,9 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/capacityreservation"
 )
-
-const capacityReservationPollPeriod = time.Minute
 
 type CapacityReservation struct {
 	provider capacityreservation.Provider
@@ -51,6 +50,7 @@ func NewCapacityReservationReconciler(clk clock.Clock, provider capacityreservat
 }
 
 func (c *CapacityReservation) Reconcile(ctx context.Context, nc *v1.EC2NodeClass) (reconcile.Result, error) {
+	pollPeriod := options.FromContext(ctx).CapacityReservationRefreshInterval
 	reservations, err := c.provider.List(ctx, nc.Spec.CapacityReservationSelectorTerms...)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("getting capacity reservations, %w", err)
@@ -58,7 +58,7 @@ func (c *CapacityReservation) Reconcile(ctx context.Context, nc *v1.EC2NodeClass
 	if len(reservations) == 0 {
 		nc.Status.CapacityReservations = nil
 		nc.StatusConditions(status.WithClock(c.clk)).SetTrue(v1.ConditionTypeCapacityReservationsReady)
-		return reconcile.Result{RequeueAfter: capacityReservationPollPeriod}, nil
+		return reconcile.Result{RequeueAfter: pollPeriod}, nil
 	}
 
 	if ids := lo.Map(reservations, func(r *ec2types.CapacityReservation, _ int) string {
@@ -86,13 +86,13 @@ func (c *CapacityReservation) Reconcile(ctx context.Context, nc *v1.EC2NodeClass
 		).Error(multierr.Combine(errors...), "failed to parse discovered capacity reservations")
 	}
 	nc.StatusConditions(status.WithClock(c.clk)).SetTrue(v1.ConditionTypeCapacityReservationsReady)
-	return reconcile.Result{RequeueAfter: c.requeueAfter(reservations...)}, nil
+	return reconcile.Result{RequeueAfter: c.requeueAfter(pollPeriod, reservations...)}, nil
 }
 
 // requeueAfter determines the duration until the next target reconciliation time based on the provided reservations. If
 // any reservations are expected to expire before we would typically requeue, the duration will be based on the
 // nearest expiration time.
-func (c *CapacityReservation) requeueAfter(reservations ...*ec2types.CapacityReservation) time.Duration {
+func (c *CapacityReservation) requeueAfter(pollPeriod time.Duration, reservations ...*ec2types.CapacityReservation) time.Duration {
 	var next *time.Time
 	for _, reservation := range reservations {
 		if reservation.EndDate == nil {
@@ -107,10 +107,10 @@ func (c *CapacityReservation) requeueAfter(reservations ...*ec2types.CapacityRes
 		}
 	}
 	if next == nil {
-		return capacityReservationPollPeriod
+		return pollPeriod
 	}
-	if d := next.Sub(c.clk.Now()); d < capacityReservationPollPeriod {
+	if d := next.Sub(c.clk.Now()); d < pollPeriod {
 		return lo.Ternary(d < 0, singleton.RequeueImmediately, d)
 	}
-	return capacityReservationPollPeriod
+	return pollPeriod
 }

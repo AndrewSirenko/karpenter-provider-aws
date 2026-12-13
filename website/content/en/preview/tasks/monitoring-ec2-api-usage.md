@@ -27,6 +27,7 @@ practices.
 | `CreateTags` | Launch (hot path) | Tagging each launched instance (fleets and launch templates are tagged in their `CreateFleet` and `CreateLaunchTemplate` requests) |
 | `TerminateInstances` | Terminate | Removing nodes during consolidation, drift, or expiration |
 | `RebootInstances` | Reboot | Rebooting unhealthy nodes in place during [Node Auto Repair]({{<ref "../concepts/disruption#repair-actions" >}}) with the `RebootForRepair` AWS feature gate |
+| `ModifyInstanceCapacityReservationAttributes` | Migration | Moving running nodes into a capacity reservation in place with the `ReservedCapacityMigration` AWS feature gate |
 | `DeleteLaunchTemplate` | Cleanup | Removing launch templates Karpenter manages |
 | `DescribeSubnets` | Discovery / refresh | Resolving `subnetSelectorTerms` for each `EC2NodeClass` |
 | `DescribeSecurityGroups` | Discovery / refresh | Resolving `securityGroupSelectorTerms` for each `EC2NodeClass` |
@@ -126,6 +127,29 @@ on an interval. These intervals are configurable (see the
 * `SECURITY_GROUP_REFRESH_INTERVAL` — how often security group data is refreshed (bounds
   `DescribeSecurityGroups`). Defaults to `1m`.
 * `AMI_REFRESH_INTERVAL` — how often AMI data is refreshed (bounds `DescribeImages`). Defaults to `1m`.
+* `CAPACITY_RESERVATION_REFRESH_INTERVAL`: how often capacity reservation data is refreshed (bounds
+  `DescribeCapacityReservations`). Defaults to `1m`.
+* `CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_SECOND`: the most `ModifyInstanceCapacityReservationAttributes`
+  calls per second when moving running nodes into capacity reservations. Defaults to `5`; `0` pauses migration.
 
 Increasing an interval reduces that call's steady-state rate proportionally — for example, changing an
 interval from `1m` to `5m` reduces that call's rate by roughly 5x.
+
+## Monitoring in-place capacity reservation migration
+
+With the `ReservedCapacityMigration` AWS feature gate, Karpenter moves running on-demand nodes into capacity
+reservations their `EC2NodeClass` selects. These metrics tell you whether that's working, and what it costs:
+
+| Question | Query |
+| --- | --- |
+| Are paid reservation slots sitting idle while on-demand nodes could use them? | `sum by (reason) (karpenter_capacity_reservation_migration_waiting)` |
+| Is migration paused, for example by a missing IAM permission? | `karpenter_capacity_reservation_migration_paused` |
+| How long do moves take, from a slot being usable to the node being covered? | `histogram_quantile(0.99, sum by (le) (rate(karpenter_capacity_reservation_migration_coverage_duration_seconds_bucket[1h])))` |
+| Do nodes flap between `reserved` and `on-demand`? | `increase(karpenter_capacity_reservation_migration_flaps_total[1h])` |
+| Are `ModifyInstanceCapacityReservationAttributes` calls failing or throttled? | `sum by (result) (rate(karpenter_capacity_reservation_migration_attempts_total[5m]))` |
+| Why aren't nodes eligible? | `karpenter_capacity_reservation_migration_ineligible` |
+| How many `DescribeCapacityReservations` calls does Karpenter make? | `sum(rate(aws_sdk_go_request_total{service="EC2",action="DescribeCapacityReservations"}[5m]))` |
+
+A missing `ec2:ModifyInstanceCapacityReservationAttributes` permission also emits a Warning event,
+`CapacityReservationMigrationUnauthorized`, on the `EC2NodeClass` and the `NodeClaim`.
+

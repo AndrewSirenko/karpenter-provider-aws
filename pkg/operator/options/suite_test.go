@@ -69,22 +69,26 @@ var _ = Describe("Options", func() {
 			"--aws-sdk-debug-log",
 			"--ami-refresh-interval", "15m",
 			"--subnet-refresh-interval", "15m",
-			"--security-group-refresh-interval", "15m")
+			"--security-group-refresh-interval", "15m",
+			"--capacity-reservation-refresh-interval", "5m",
+			"--capacity-reservation-migration-max-modify-per-second", "3")
 		Expect(err).ToNot(HaveOccurred())
 		expectOptionsEqual(opts, test.Options(test.OptionsFields{
-			ClusterCABundle:              lo.ToPtr("env-bundle"),
-			ClusterName:                  lo.ToPtr("env-cluster"),
-			ClusterEndpoint:              lo.ToPtr("https://env-cluster"),
-			PricingEndpointRegion:        lo.ToPtr("us-east-1"),
-			IsolatedVPC:                  lo.ToPtr(true),
-			VMMemoryOverheadPercent:      lo.ToPtr[float64](0.1),
-			InterruptionQueue:            lo.ToPtr("env-cluster"),
-			ReservedENIs:                 lo.ToPtr(10),
-			DisableDryRun:                lo.ToPtr(true),
-			AWSSDKDebugLog:               lo.ToPtr(true),
-			AMIRefreshInterval:           lo.ToPtr(15 * time.Minute),
-			SubnetRefreshInterval:        lo.ToPtr(15 * time.Minute),
-			SecurityGroupRefreshInterval: lo.ToPtr(15 * time.Minute),
+			ClusterCABundle:                    lo.ToPtr("env-bundle"),
+			ClusterName:                        lo.ToPtr("env-cluster"),
+			ClusterEndpoint:                    lo.ToPtr("https://env-cluster"),
+			PricingEndpointRegion:              lo.ToPtr("us-east-1"),
+			IsolatedVPC:                        lo.ToPtr(true),
+			VMMemoryOverheadPercent:            lo.ToPtr[float64](0.1),
+			InterruptionQueue:                  lo.ToPtr("env-cluster"),
+			ReservedENIs:                       lo.ToPtr(10),
+			DisableDryRun:                      lo.ToPtr(true),
+			AWSSDKDebugLog:                     lo.ToPtr(true),
+			AMIRefreshInterval:                 lo.ToPtr(15 * time.Minute),
+			SubnetRefreshInterval:              lo.ToPtr(15 * time.Minute),
+			SecurityGroupRefreshInterval:       lo.ToPtr(15 * time.Minute),
+			CapacityReservationRefreshInterval: lo.ToPtr(5 * time.Minute),
+			CapacityReservationMigrationMaxModifyPerSecond: lo.ToPtr(3),
 		}))
 	})
 	It("should correctly fallback to env vars when CLI flags aren't set", func() {
@@ -101,6 +105,8 @@ var _ = Describe("Options", func() {
 		os.Setenv("AMI_REFRESH_INTERVAL", "30m")
 		os.Setenv("SUBNET_REFRESH_INTERVAL", "15m")
 		os.Setenv("SECURITY_GROUP_REFRESH_INTERVAL", "15m")
+		os.Setenv("CAPACITY_RESERVATION_REFRESH_INTERVAL", "2m")
+		os.Setenv("CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_SECOND", "0")
 
 		// Add flags after we set the environment variables so that the parsing logic correctly refers
 		// to the new environment variable values
@@ -108,20 +114,30 @@ var _ = Describe("Options", func() {
 		err := opts.Parse(fs)
 		Expect(err).ToNot(HaveOccurred())
 		expectOptionsEqual(opts, test.Options(test.OptionsFields{
-			ClusterCABundle:              lo.ToPtr("env-bundle"),
-			ClusterName:                  lo.ToPtr("env-cluster"),
-			ClusterEndpoint:              lo.ToPtr("https://env-cluster"),
-			PricingEndpointRegion:        lo.ToPtr("us-east-1"),
-			IsolatedVPC:                  lo.ToPtr(true),
-			VMMemoryOverheadPercent:      lo.ToPtr[float64](0.1),
-			InterruptionQueue:            lo.ToPtr("env-cluster"),
-			ReservedENIs:                 lo.ToPtr(10),
-			DisableDryRun:                lo.ToPtr(false),
-			AWSSDKDebugLog:               lo.ToPtr(true),
-			AMIRefreshInterval:           lo.ToPtr(30 * time.Minute),
-			SubnetRefreshInterval:        lo.ToPtr(15 * time.Minute),
-			SecurityGroupRefreshInterval: lo.ToPtr(15 * time.Minute),
+			ClusterCABundle:                    lo.ToPtr("env-bundle"),
+			ClusterName:                        lo.ToPtr("env-cluster"),
+			ClusterEndpoint:                    lo.ToPtr("https://env-cluster"),
+			PricingEndpointRegion:              lo.ToPtr("us-east-1"),
+			IsolatedVPC:                        lo.ToPtr(true),
+			VMMemoryOverheadPercent:            lo.ToPtr[float64](0.1),
+			InterruptionQueue:                  lo.ToPtr("env-cluster"),
+			ReservedENIs:                       lo.ToPtr(10),
+			DisableDryRun:                      lo.ToPtr(false),
+			AWSSDKDebugLog:                     lo.ToPtr(true),
+			AMIRefreshInterval:                 lo.ToPtr(30 * time.Minute),
+			SubnetRefreshInterval:              lo.ToPtr(15 * time.Minute),
+			SecurityGroupRefreshInterval:       lo.ToPtr(15 * time.Minute),
+			CapacityReservationRefreshInterval: lo.ToPtr(2 * time.Minute),
+			CapacityReservationMigrationMaxModifyPerSecond: lo.ToPtr(0),
 		}))
+	})
+
+	It("should correctly use default capacity reservation settings when not specified", func() {
+		opts.AddFlags(fs)
+		err := opts.Parse(fs, "--cluster-name", "test-cluster")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(opts.CapacityReservationRefreshInterval).To(Equal(time.Minute))
+		Expect(opts.CapacityReservationMigrationMaxModifyPerSecond).To(Equal(5))
 	})
 
 	It("should correctly use default ami-refresh-interval when not specified", func() {
@@ -156,6 +172,21 @@ var _ = Describe("Options", func() {
 			Expect(opts.FeatureGates.DRANVIDIAGPU).To(BeFalse())
 			Expect(opts.FeatureGates.DRAEFA).To(BeFalse())
 			Expect(opts.FeatureGates.RebootForRepair).To(BeFalse())
+			Expect(opts.FeatureGates.ReservedCapacityMigration).To(BeFalse())
+		})
+		It("should enable ReservedCapacityMigration from the CLI flag", func() {
+			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--aws-feature-gates", "ReservedCapacityMigration=true")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(opts.FeatureGates.ReservedCapacityMigration).To(BeTrue())
+			Expect(opts.FeatureGates.RebootForRepair).To(BeFalse())
+		})
+		It("should enable ReservedCapacityMigration from the AWS_FEATURE_GATES env var", func() {
+			os.Setenv("AWS_FEATURE_GATES", "ReservedCapacityMigration=true")
+			fs = &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts.AddFlags(fs)
+			err := opts.Parse(fs, "--cluster-name", "test-cluster")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(opts.FeatureGates.ReservedCapacityMigration).To(BeTrue())
 		})
 		It("should enable RebootForRepair from the CLI flag", func() {
 			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--aws-feature-gates", "RebootForRepair=true")
@@ -264,6 +295,14 @@ var _ = Describe("Options", func() {
 			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--security-group-refresh-interval", "30s")
 			Expect(err).To(HaveOccurred())
 		})
+		It("should fail when capacity-reservation-refresh-interval is less than 1m", func() {
+			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--capacity-reservation-refresh-interval", "30s")
+			Expect(err).To(HaveOccurred())
+		})
+		It("should fail when capacity-reservation-migration-max-modify-per-second is negative", func() {
+			err := opts.Parse(fs, "--cluster-name", "test-cluster", "--capacity-reservation-migration-max-modify-per-second", "-1")
+			Expect(err).To(HaveOccurred())
+		})
 	})
 })
 
@@ -282,5 +321,7 @@ func expectOptionsEqual(optsA *options.Options, optsB *options.Options) {
 	Expect(optsA.AMIRefreshInterval).To(Equal(optsB.AMIRefreshInterval))
 	Expect(optsA.SubnetRefreshInterval).To(Equal(optsB.SubnetRefreshInterval))
 	Expect(optsA.SecurityGroupRefreshInterval).To(Equal(optsB.SecurityGroupRefreshInterval))
+	Expect(optsA.CapacityReservationRefreshInterval).To(Equal(optsB.CapacityReservationRefreshInterval))
+	Expect(optsA.CapacityReservationMigrationMaxModifyPerSecond).To(Equal(optsB.CapacityReservationMigrationMaxModifyPerSecond))
 	Expect(optsA.FeatureGates.NodeClassCEL).To(Equal(optsB.FeatureGates.NodeClassCEL))
 }

@@ -38,29 +38,32 @@ type optionsKey struct{}
 type FeatureGates struct {
 	inputStr string
 
-	NodeClassCEL    bool
-	DRANVIDIAGPU    bool
-	DRAEFA          bool
-	RebootForRepair bool
+	NodeClassCEL              bool
+	DRANVIDIAGPU              bool
+	DRAEFA                    bool
+	RebootForRepair           bool
+	ReservedCapacityMigration bool
 }
 
 type Options struct {
-	ClusterCABundle              string
-	ClusterName                  string
-	ClusterEndpoint              string
-	PricingEndpointRegion        string
-	IsolatedVPC                  bool
-	EKSControlPlane              bool
-	VMMemoryOverheadPercent      float64
-	InterruptionQueue            string
-	ReservedENIs                 int
-	DisableDryRun                bool
-	AWSSDKDebugLog               bool
-	EnableZonalShift             bool
-	AMIRefreshInterval           time.Duration
-	SubnetRefreshInterval        time.Duration
-	SecurityGroupRefreshInterval time.Duration
-	FeatureGates                 FeatureGates
+	ClusterCABundle                                string
+	ClusterName                                    string
+	ClusterEndpoint                                string
+	PricingEndpointRegion                          string
+	IsolatedVPC                                    bool
+	EKSControlPlane                                bool
+	VMMemoryOverheadPercent                        float64
+	InterruptionQueue                              string
+	ReservedENIs                                   int
+	DisableDryRun                                  bool
+	AWSSDKDebugLog                                 bool
+	EnableZonalShift                               bool
+	AMIRefreshInterval                             time.Duration
+	SubnetRefreshInterval                          time.Duration
+	SecurityGroupRefreshInterval                   time.Duration
+	CapacityReservationRefreshInterval             time.Duration
+	CapacityReservationMigrationMaxModifyPerSecond int
+	FeatureGates                                   FeatureGates
 }
 
 func (o *Options) AddFlags(fs *coreoptions.FlagSet) {
@@ -79,7 +82,9 @@ func (o *Options) AddFlags(fs *coreoptions.FlagSet) {
 	fs.DurationVar(&o.AMIRefreshInterval, "ami-refresh-interval", env.WithDefaultDuration("AMI_REFRESH_INTERVAL", time.Minute), "How often Karpenter refreshes AMI data from EC2. Increasing this value will reduce the number of DescribeImages API calls at the cost of increased staleness in AMI discovery and drift detection. Must be at least 1m.")
 	fs.DurationVar(&o.SubnetRefreshInterval, "subnet-refresh-interval", env.WithDefaultDuration("SUBNET_REFRESH_INTERVAL", time.Minute), "How often Karpenter refreshes subnet data from EC2. Increasing this value will reduce the number of DescribeSubnets API calls at the cost of increased staleness in subnet discovery. Must be at least 1m.")
 	fs.DurationVar(&o.SecurityGroupRefreshInterval, "security-group-refresh-interval", env.WithDefaultDuration("SECURITY_GROUP_REFRESH_INTERVAL", time.Minute), "How often Karpenter refreshes security group data from EC2. Increasing this value will reduce the number of DescribeSecurityGroups API calls at the cost of increased staleness in security group discovery. Must be at least 1m.")
-	fs.StringVar(&o.FeatureGates.inputStr, "aws-feature-gates", env.WithDefaultString("AWS_FEATURE_GATES", "NodeClassCEL=false,DRANVIDIAGPU=false,DRAEFA=false,RebootForRepair=false"), "Optional AWS-specific features can be enabled / disabled using feature gates. Current options are: NodeClassCEL, DRANVIDIAGPU, DRAEFA, RebootForRepair.")
+	fs.DurationVar(&o.CapacityReservationRefreshInterval, "capacity-reservation-refresh-interval", env.WithDefaultDuration("CAPACITY_RESERVATION_REFRESH_INTERVAL", time.Minute), "How often Karpenter refreshes capacity reservation data from EC2. Increasing this value will reduce the number of DescribeCapacityReservations API calls at the cost of discovering new, freed or canceled capacity reservations later. Must be at least 1m.")
+	fs.IntVar(&o.CapacityReservationMigrationMaxModifyPerSecond, "capacity-reservation-migration-max-modify-per-second", env.WithDefaultInt("CAPACITY_RESERVATION_MIGRATION_MAX_MODIFY_PER_SECOND", 5), "The maximum number of ModifyInstanceCapacityReservationAttributes API calls Karpenter makes per second to move running nodes into capacity reservations. Lowering this value reduces mutating EC2 API calls at the cost of moving large fleets more slowly. 0 pauses migration. Only used with the ReservedCapacityMigration feature gate.")
+	fs.StringVar(&o.FeatureGates.inputStr, "aws-feature-gates", env.WithDefaultString("AWS_FEATURE_GATES", "NodeClassCEL=false,DRANVIDIAGPU=false,DRAEFA=false,RebootForRepair=false,ReservedCapacityMigration=false"), "Optional AWS-specific features can be enabled / disabled using feature gates. Current options are: NodeClassCEL, DRANVIDIAGPU, DRAEFA, RebootForRepair, ReservedCapacityMigration.")
 }
 
 func (o *Options) Parse(fs *coreoptions.FlagSet, args ...string) error {
@@ -102,10 +107,11 @@ func (o *Options) Parse(fs *coreoptions.FlagSet, args ...string) error {
 
 func DefaultFeatureGates() FeatureGates {
 	return FeatureGates{
-		NodeClassCEL:    false,
-		DRANVIDIAGPU:    false,
-		DRAEFA:          false,
-		RebootForRepair: false,
+		NodeClassCEL:              false,
+		DRANVIDIAGPU:              false,
+		DRAEFA:                    false,
+		RebootForRepair:           false,
+		ReservedCapacityMigration: false,
 	}
 }
 
@@ -129,6 +135,9 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 	}
 	if val, ok := gateMap["RebootForRepair"]; ok {
 		gates.RebootForRepair = val
+	}
+	if val, ok := gateMap["ReservedCapacityMigration"]; ok {
+		gates.ReservedCapacityMigration = val
 	}
 
 	return gates, nil

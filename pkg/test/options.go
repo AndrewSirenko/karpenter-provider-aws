@@ -25,28 +25,32 @@ import (
 )
 
 type FeatureGates struct {
-	NodeClassCEL *bool
-	DRANVIDIAGPU *bool
-	DRAEFA       *bool
+	NodeClassCEL              *bool
+	DRANVIDIAGPU              *bool
+	DRAEFA                    *bool
+	RebootForRepair           *bool
+	ReservedCapacityMigration *bool
 }
 
 type OptionsFields struct {
-	ClusterCABundle              *string
-	ClusterName                  *string
-	ClusterEndpoint              *string
-	PricingEndpointRegion        *string
-	IsolatedVPC                  *bool
-	EKSControlPlane              *bool
-	VMMemoryOverheadPercent      *float64
-	InterruptionQueue            *string
-	ReservedENIs                 *int
-	DisableDryRun                *bool
-	AWSSDKDebugLog               *bool
-	AMIRefreshInterval           *time.Duration
-	SubnetRefreshInterval        *time.Duration
-	SecurityGroupRefreshInterval *time.Duration
-	EnableZonalShift             *bool
-	FeatureGates                 FeatureGates
+	ClusterCABundle                                *string
+	ClusterName                                    *string
+	ClusterEndpoint                                *string
+	PricingEndpointRegion                          *string
+	IsolatedVPC                                    *bool
+	EKSControlPlane                                *bool
+	VMMemoryOverheadPercent                        *float64
+	InterruptionQueue                              *string
+	ReservedENIs                                   *int
+	DisableDryRun                                  *bool
+	AWSSDKDebugLog                                 *bool
+	AMIRefreshInterval                             *time.Duration
+	SubnetRefreshInterval                          *time.Duration
+	SecurityGroupRefreshInterval                   *time.Duration
+	CapacityReservationRefreshInterval             *time.Duration
+	CapacityReservationMigrationMaxModifyPerSecond *int
+	EnableZonalShift                               *bool
+	FeatureGates                                   FeatureGates
 }
 
 func Options(overrides ...OptionsFields) *options.Options {
@@ -57,25 +61,29 @@ func Options(overrides ...OptionsFields) *options.Options {
 		}
 	}
 	return &options.Options{
-		ClusterCABundle:              lo.FromPtrOr(opts.ClusterCABundle, ""),
-		ClusterName:                  lo.FromPtrOr(opts.ClusterName, "test-cluster"),
-		ClusterEndpoint:              lo.FromPtrOr(opts.ClusterEndpoint, "https://test-cluster"),
-		PricingEndpointRegion:        lo.FromPtrOr(opts.PricingEndpointRegion, ""),
-		IsolatedVPC:                  lo.FromPtrOr(opts.IsolatedVPC, false),
-		EKSControlPlane:              lo.FromPtrOr(opts.EKSControlPlane, false),
-		VMMemoryOverheadPercent:      lo.FromPtrOr(opts.VMMemoryOverheadPercent, 0.075),
-		InterruptionQueue:            lo.FromPtrOr(opts.InterruptionQueue, ""),
-		ReservedENIs:                 lo.FromPtrOr(opts.ReservedENIs, 0),
-		DisableDryRun:                lo.FromPtrOr(opts.DisableDryRun, false),
-		AWSSDKDebugLog:               lo.FromPtrOr(opts.AWSSDKDebugLog, false),
-		AMIRefreshInterval:           lo.FromPtrOr(opts.AMIRefreshInterval, time.Minute),
-		SubnetRefreshInterval:        lo.FromPtrOr(opts.SubnetRefreshInterval, time.Minute),
-		SecurityGroupRefreshInterval: lo.FromPtrOr(opts.SecurityGroupRefreshInterval, time.Minute),
-		EnableZonalShift:             lo.FromPtrOr(opts.EnableZonalShift, false),
+		ClusterCABundle:                    lo.FromPtrOr(opts.ClusterCABundle, ""),
+		ClusterName:                        lo.FromPtrOr(opts.ClusterName, "test-cluster"),
+		ClusterEndpoint:                    lo.FromPtrOr(opts.ClusterEndpoint, "https://test-cluster"),
+		PricingEndpointRegion:              lo.FromPtrOr(opts.PricingEndpointRegion, ""),
+		IsolatedVPC:                        lo.FromPtrOr(opts.IsolatedVPC, false),
+		EKSControlPlane:                    lo.FromPtrOr(opts.EKSControlPlane, false),
+		VMMemoryOverheadPercent:            lo.FromPtrOr(opts.VMMemoryOverheadPercent, 0.075),
+		InterruptionQueue:                  lo.FromPtrOr(opts.InterruptionQueue, ""),
+		ReservedENIs:                       lo.FromPtrOr(opts.ReservedENIs, 0),
+		DisableDryRun:                      lo.FromPtrOr(opts.DisableDryRun, false),
+		AWSSDKDebugLog:                     lo.FromPtrOr(opts.AWSSDKDebugLog, false),
+		AMIRefreshInterval:                 lo.FromPtrOr(opts.AMIRefreshInterval, time.Minute),
+		SubnetRefreshInterval:              lo.FromPtrOr(opts.SubnetRefreshInterval, time.Minute),
+		SecurityGroupRefreshInterval:       lo.FromPtrOr(opts.SecurityGroupRefreshInterval, time.Minute),
+		CapacityReservationRefreshInterval: lo.FromPtrOr(opts.CapacityReservationRefreshInterval, time.Minute),
+		CapacityReservationMigrationMaxModifyPerSecond: lo.FromPtrOr(opts.CapacityReservationMigrationMaxModifyPerSecond, 5),
+		EnableZonalShift: lo.FromPtrOr(opts.EnableZonalShift, false),
 		FeatureGates: options.FeatureGates{
-			NodeClassCEL: lo.FromPtrOr(opts.FeatureGates.NodeClassCEL, false),
-			DRANVIDIAGPU: lo.FromPtrOr(opts.FeatureGates.DRANVIDIAGPU, false),
-			DRAEFA:       lo.FromPtrOr(opts.FeatureGates.DRAEFA, false),
+			NodeClassCEL:              lo.FromPtrOr(opts.FeatureGates.NodeClassCEL, false),
+			DRANVIDIAGPU:              lo.FromPtrOr(opts.FeatureGates.DRANVIDIAGPU, false),
+			DRAEFA:                    lo.FromPtrOr(opts.FeatureGates.DRAEFA, false),
+			RebootForRepair:           lo.FromPtrOr(opts.FeatureGates.RebootForRepair, false),
+			ReservedCapacityMigration: lo.FromPtrOr(opts.FeatureGates.ReservedCapacityMigration, false),
 		},
 	}
 }
