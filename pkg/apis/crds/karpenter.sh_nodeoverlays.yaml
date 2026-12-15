@@ -99,8 +99,6 @@ spec:
                             rule: self in ["karpenter.sh/capacity-type", "karpenter.sh/nodepool"] || !self.find("^([^/]+)").endsWith("karpenter.sh")
                           - message: label "kubernetes.io/hostname" is restricted
                             rule: self != "kubernetes.io/hostname"
-                          - message: label domain "karpenter.k8s.aws" is restricted
-                            rule: self in ["karpenter.k8s.aws/ec2nodeclass", "karpenter.k8s.aws/instance-encryption-in-transit-supported", "karpenter.k8s.aws/instance-category", "karpenter.k8s.aws/instance-hypervisor", "karpenter.k8s.aws/instance-family", "karpenter.k8s.aws/instance-generation", "karpenter.k8s.aws/instance-local-nvme", "karpenter.k8s.aws/instance-size", "karpenter.k8s.aws/instance-cpu", "karpenter.k8s.aws/instance-cpu-manufacturer", "karpenter.k8s.aws/instance-cpu-sustained-clock-speed-mhz", "karpenter.k8s.aws/instance-memory", "karpenter.k8s.aws/instance-ebs-bandwidth", "karpenter.k8s.aws/instance-network-bandwidth", "karpenter.k8s.aws/instance-gpu-name", "karpenter.k8s.aws/instance-gpu-manufacturer", "karpenter.k8s.aws/instance-gpu-count", "karpenter.k8s.aws/instance-gpu-memory", "karpenter.k8s.aws/instance-accelerator-name", "karpenter.k8s.aws/instance-accelerator-manufacturer", "karpenter.k8s.aws/instance-accelerator-count", "karpenter.k8s.aws/instance-capability-flex"] || !self.find("^([^/]+)").endsWith("karpenter.k8s.aws")
                       operator:
                         description: |-
                           Represents a key's relationship to a set of values.
@@ -141,6 +139,76 @@ spec:
                       rule: 'self.all(x, x.operator == ''In'' ? x.values.size() != 0 : true)'
                     - message: requirements operator 'Gt', 'Lt', 'Gte' or 'Lte' must have a single positive integer value
                       rule: 'self.all(x, (x.operator == ''Gt'' || x.operator == ''Lt'' || x.operator == ''Gte'' || x.operator == ''Lte'') ? (x.values.size() == 1 && int(x.values[0]) >= 0) : true)'
+                storageCapacity:
+                  description: |-
+                    storageCapacity overrides the storage each listed node-local CSI driver can provision on nodes of the matched
+                    instance types. Karpenter only places pods on a node while the total size of their claims for a driver fits
+                    in its capacity. Drivers that are not listed keep the capacity reported by the cloud provider. A driver with no
+                    capacity from the cloud provider or from an overlay is not constrained. A capacity of zero means the driver
+                    cannot provision storage on the matched instance types.
+                  items:
+                    description: StorageCapacity is the storage a node-local CSI driver can provision on a node.
+                    properties:
+                      capacity:
+                        anyOf:
+                          - type: integer
+                          - type: string
+                        description: capacity is the total size of the volumes the driver can provision on a node.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      driver:
+                        description: driver is the name of the CSI driver, matching the provisioner of the claims' StorageClass.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                          - message: driver must not be empty
+                            rule: self != ''
+                    required:
+                      - capacity
+                      - driver
+                    type: object
+                  maxItems: 32
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - message: driver must be unique
+                      rule: self.all(x, self.exists_one(y, y.driver == x.driver))
+                volumeAttachmentLimits:
+                  description: |-
+                    volumeAttachmentLimits overrides the number of volumes each listed CSI driver can attach to nodes of the
+                    matched instance types. Drivers that are not listed keep the limit reported by the cloud provider. A driver
+                    with no limit from the cloud provider or from an overlay is treated as unlimited until the node's CSINode
+                    reports a limit. Once a node registers, the limit in its CSINode takes precedence.
+                  items:
+                    description: VolumeAttachmentLimit is the maximum number of volumes a CSI driver can attach to a node.
+                    properties:
+                      driver:
+                        description: driver is the name of the CSI driver, matching the driver name in the node's CSINode.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                          - message: driver must not be empty
+                            rule: self != ''
+                      limit:
+                        description: limit is the maximum number of volumes the driver can attach to a node.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                        x-kubernetes-validations:
+                          - message: limit must be greater than or equal to 0
+                            rule: self >= 0
+                    required:
+                      - driver
+                      - limit
+                    type: object
+                  maxItems: 32
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - message: driver must be unique
+                      rule: self.all(x, self.exists_one(y, y.driver == x.driver))
                 weight:
                   description: |-
                     Weight defines the priority of this NodeOverlay when overriding node attributes.

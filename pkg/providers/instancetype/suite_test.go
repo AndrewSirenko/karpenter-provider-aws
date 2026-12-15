@@ -2586,6 +2586,30 @@ var _ = Describe("InstanceTypeProvider", func() {
 			Expect(node.Labels).To(HaveKeyWithValue(karpv1.NodePoolLabelKey, nodePool.Name))
 		})
 	})
+	Context("Instance Store CSI Storage Capacity", func() {
+		capacityOf := func(name string) string {
+			instanceTypes, err := awsEnv.InstanceTypesProvider.List(ctx, nodeClass)
+			Expect(err).To(BeNil())
+			it, ok := lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool { return it.Name == name })
+			Expect(ok).To(BeTrue(), name)
+			c, ok := it.StorageCapacity[instancetype.InstanceStoreCSIDriver]
+			Expect(ok).To(BeTrue(), name)
+			return c.String()
+		}
+		It("should report the NVMe instance store size for supported instance types", func() {
+			Expect(capacityOf("m6idn.32xlarge")).To(Equal("7600G"))
+		})
+		It("should report no storage for instance types without an instance store", func() {
+			Expect(capacityOf("m5.large")).To(Equal("0"))
+		})
+		It("should report no storage for instance families the driver does not support", func() {
+			Expect(capacityOf("g4dn.8xlarge")).To(Equal("0"))
+		})
+		It("should report no storage when the EC2NodeClass uses the instance store for ephemeral storage", func() {
+			nodeClass.Spec.InstanceStorePolicy = lo.ToPtr(v1.InstanceStorePolicyRAID0)
+			Expect(capacityOf("m6idn.32xlarge")).To(Equal("0"))
+		})
+	})
 	Context("Ephemeral Storage", func() {
 		BeforeEach(func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2@latest"}}
