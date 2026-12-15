@@ -187,6 +187,7 @@ func (p *DefaultProvider) InjectOfferings(
 			Capacity:               it.Capacity,
 			Overhead:               it.Overhead,
 			VolumeAttachmentLimits: it.VolumeAttachmentLimits,
+			StorageCapacity:        it.StorageCapacity,
 			DynamicResources:       it.DynamicResources,
 			AttributeBindings:      it.AttributeBindings,
 		})

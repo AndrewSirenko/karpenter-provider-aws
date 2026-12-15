@@ -323,6 +323,7 @@ func NewInstanceType(
 			EvictionThreshold: evictionThreshold(memory(ctx, info), ephemeralStorage(info, amiFamily, blockDeviceMappings, instanceStorePolicy), evictionHard),
 		},
 		VolumeAttachmentLimits: volumeAttachmentLimits(info),
+		StorageCapacity:        storageCapacity(info, instanceStorePolicy),
 	}
 	if it.Requirements.Compatible(scheduling.NewRequirements(scheduling.NewRequirement(corev1.LabelOSStable, corev1.NodeSelectorOpIn, string(corev1.Windows)))) == nil {
 		it.Capacity[v1.ResourcePrivateIPv4Address] = *privateIPv4Address(string(info.InstanceType))
@@ -607,6 +608,34 @@ func volumeAttachmentLimits(info ec2types.InstanceTypeInfo) map[string]int {
 		return nil
 	}
 	return map[string]int{"ebs.csi.aws.com": int(*info.EbsInfo.MaximumEbsAttachments) - 1}
+}
+
+// InstanceStoreCSIDriver is the EC2 instance store CSI driver, which provisions volumes from the instance's NVMe
+// instance store disks.
+const InstanceStoreCSIDriver = "lis.csi.aws.com"
+
+// instanceStoreCSIUnsupportedFamilies are the instance families the EC2 instance store CSI driver does not support.
+// https://docs.aws.amazon.com/eks/latest/userguide/lis-csi.html#lis-csi-considerations, plus the families the driver
+// DaemonSet excludes by node affinity.
+var instanceStoreCSIUnsupportedFamilies = sets.New(
+	"c1", "c3", "c4", "c5ad", "c5d", "c6gd", "d2", "d3", "d3en", "dl1", "e3", "edge1gd", "f1", "g2", "g3", "g4ad",
+	"g4dn", "h1", "hsm1", "i2", "i3", "i3en", "im8gexn", "is4iexn", "m1", "m2", "m3", "m4", "m5ad", "m5d", "m5dn",
+	"m6gd", "p2", "p3", "p3dn", "p4d", "p4de", "r3", "r4", "r5ad", "r5d", "r5dn", "r6gd", "t1", "t2", "x1", "x1e",
+	"x2gd", "z1d",
+)
+
+// storageCapacity returns the storage the EC2 instance store CSI driver can provision on the instance type: the full
+// NVMe instance store, or zero when the instance type has none, the driver does not support it, or the EC2NodeClass
+// already formats the instance store as the node's ephemeral storage.
+func storageCapacity(info ec2types.InstanceTypeInfo, instanceStorePolicy *v1.InstanceStorePolicy) map[string]resource.Quantity {
+	family := strings.Split(string(info.InstanceType), ".")[0]
+	if info.InstanceStorageInfo == nil || info.InstanceStorageInfo.TotalSizeInGB == nil ||
+		info.InstanceStorageInfo.NvmeSupport == ec2types.EphemeralNvmeSupportUnsupported ||
+		instanceStoreCSIUnsupportedFamilies.Has(family) ||
+		lo.FromPtr(instanceStorePolicy) == v1.InstanceStorePolicyRAID0 {
+		return map[string]resource.Quantity{InstanceStoreCSIDriver: resource.MustParse("0")}
+	}
+	return map[string]resource.Quantity{InstanceStoreCSIDriver: *resources.Quantity(fmt.Sprintf("%dG", *info.InstanceStorageInfo.TotalSizeInGB))}
 }
 
 // awsPodENI relies on the VPC resource controller to populate the vpc.amazonaws.com/pod-eni resource
