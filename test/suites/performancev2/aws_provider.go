@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/samber/lo"
@@ -30,6 +31,7 @@ import (
 	"sigs.k8s.io/karpenter/test/suites/performancev2/env"
 	"sigs.k8s.io/karpenter/test/suites/performancev2/perf"
 
+	"github.com/aws/karpenter-provider-aws/kwok/ec2"
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	"github.com/aws/karpenter-provider-aws/pkg/test"
 )
@@ -100,6 +102,10 @@ func AWS(c env.Clients) *perf.Provider {
 		Capture:      []string{"aws_sdk_go_"},
 		ReproEnv:     []string{"CLUSTER_NAME", "KARPENTER_NAMESPACE"},
 		Levels:       Levels(),
+		LaunchDelay: func(_ *karpv1.NodePool, nodeClass client.Object, d time.Duration) {
+			nc := nodeClass.(*v1.EC2NodeClass)
+			nc.Spec.Tags = lo.Assign(nc.Spec.Tags, map[string]string{ec2.CreateDelayTagKey: d.String()})
+		},
 	}
 	sink, err := timestreamSinkFromEnv(context.Background(), append(append([]perf.Metric(nil), perf.Metrics...), p.Metrics...))
 	if err != nil {
@@ -121,7 +127,8 @@ func Levels() perf.Levels {
 			perf.PodReady.P95.Experimental(52), perf.PodReady.P99.Experimental(63),
 			perf.Nodes.Experimental(185), perf.HeapMB.Experimental(306.2), perf.CPUCores.Experimental(0.948),
 		},
-		"pods/consolidation": {},
+		"pods/consolidation":            {},
+		"podsOverlappedCreate/scaleOut": {},
 		"nodepools/scheduling": {
 			perf.TotalTimeSeconds.Experimental(88), perf.PodReady.P95.Experimental(88),
 			perf.HeapMB.Experimental(3281.8), perf.CPUCores.Experimental(3.467),

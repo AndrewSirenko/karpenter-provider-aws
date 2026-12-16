@@ -144,6 +144,61 @@ var _ = Describe("CreateFleet", func() {
 		Expect(lo.FromPtr(instance.Placement.AvailabilityZone)).To(Equal(lo.FromPtr(fi.LaunchTemplateAndOverrides.Overrides.AvailabilityZone)))
 	}
 
+	Context("Create delay", func() {
+		tagged := func(value string) *ec2.CreateFleetInput {
+			input := createFleetInput(ltConfig("lt-amd64", override("c6a.large", "subnet-a")))
+			input.TagSpecifications = []ec2types.TagSpecification{{ResourceType: ec2types.ResourceTypeInstance, Tags: []ec2types.Tag{
+				{Key: lo.ToPtr("karpenter.sh/nodepool"), Value: lo.ToPtr("default")},
+				{Key: lo.ToPtr(CreateDelayTagKey), Value: lo.ToPtr(value)},
+			}}}
+			return input
+		}
+		createFleet := func(ctx context.Context, input *ec2.CreateFleetInput) (time.Duration, error) {
+			start := time.Now()
+			_, err := client.CreateFleet(ctx, input)
+			return time.Since(start), err
+		}
+		It("should wait for the request's create-delay tag before returning", func() {
+			took, err := createFleet(ctx, tagged("300ms"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(took).To(BeNumerically(">=", 300*time.Millisecond))
+		})
+		It("should wait for the controller's create delay when the request has no tag", func() {
+			client.createDelay = 300 * time.Millisecond
+			took, err := createFleet(ctx, createFleetInput(ltConfig("lt-amd64", override("c6a.large", "subnet-a"))))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(took).To(BeNumerically(">=", 300*time.Millisecond))
+		})
+		It("should prefer the tag over the controller's create delay", func() {
+			client.createDelay = time.Hour
+			bounded, cancelBounded := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelBounded()
+			took, err := createFleet(bounded, tagged("0s"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(took).To(BeNumerically("<", time.Second))
+		})
+		It("should not wait for a DryRun", func() {
+			input := tagged("1h")
+			input.DryRun = lo.ToPtr(true)
+			took, err := createFleet(ctx, input)
+			Expect(err).To(HaveOccurred())
+			Expect(took).To(BeNumerically("<", time.Second))
+		})
+		It("should stop waiting and launch nothing when the context is canceled", func() {
+			canceled, cancelCreate := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancelCreate()
+			took, err := createFleet(canceled, tagged("1h"))
+			Expect(err).To(MatchError(context.DeadlineExceeded))
+			Expect(took).To(BeNumerically("<", 5*time.Second))
+			n := 0
+			client.instances.Range(func(_, _ any) bool { n++; return true })
+			Expect(n).To(BeZero())
+		})
+		It("should fail on a tag that isn't a duration", func() {
+			_, err := createFleet(ctx, tagged("soon"))
+			Expect(err).To(MatchError(ContainSubstring(CreateDelayTagKey)))
+		})
+	})
 	It("should launch the cheapest override within a single launch template config", func() {
 		out, err := client.CreateFleet(ctx, createFleetInput(
 			ltConfig("lt-amd64", override("m6a.large", "subnet-a"), override("c6a.large", "subnet-b")),

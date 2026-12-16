@@ -31,6 +31,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -44,6 +45,7 @@ import (
 	"sigs.k8s.io/karpenter/test/suites/performancev2/perf"
 	"sigs.k8s.io/karpenter/test/suites/performancev2/perf/scenarios"
 
+	"github.com/aws/karpenter-provider-aws/kwok/ec2"
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	"github.com/aws/karpenter-provider-aws/test/suites/performancev2"
 )
@@ -120,7 +122,7 @@ func provider(levels perf.Levels, mutate ...func(*perf.Provider)) *perf.Provider
 // fakeScenario runs one zero-pod phase that lasts a few sample periods, so the source scrapes several times.
 func fakeScenario(name string, check func(*perf.Result)) perf.Scenario {
 	return perf.Scenario{
-		Name: name, Vectors: map[perf.Vector]int{perf.VectorPods: 10},
+		Name: name, Question: "Does the " + name + " seam work?", Vectors: map[perf.Vector]int{perf.VectorPods: 10},
 		Phases: []perf.PhaseSpec{{Name: "scaleOut"}},
 		Run: func(r *perf.Run) {
 			ph := r.StartPhase("scaleOut")
@@ -165,7 +167,7 @@ var _ = perf.Suite(func() *perf.Provider {
 // The plugin's TimeoutScale stretches the scenarios' waits.
 var _ = perf.Suite(func() *perf.Provider {
 	return provider(perf.Levels{"timeouts/scaleOut": {}})
-}, perf.Scenario{Name: "timeouts", Vectors: map[perf.Vector]int{perf.VectorPods: 1}, Phases: []perf.PhaseSpec{{Name: "scaleOut"}},
+}, perf.Scenario{Name: "timeouts", Question: "Does TimeoutScale stretch waits?", Vectors: map[perf.Vector]int{perf.VectorPods: 1}, Phases: []perf.PhaseSpec{{Name: "scaleOut"}},
 	Run: func(r *perf.Run) {
 		Expect(r.Provider.TimeoutScale).To(BeNumerically(">", 1))
 		r.Create(r.NodeClass, r.NodePool) // the fake API server never marks the NodePool Ready
@@ -191,13 +193,15 @@ var _ = Describe("AWS plugin", func() {
 	})
 	It("enables every core scenario and passes validation and the evidence check, so no Stable gate lacks a planted regression", func() {
 		p := performancev2.AWS(env.Clients{})
-		for _, s := range scenarios.All {
-			for _, ph := range s.Phases {
-				Expect(p.Levels).To(HaveKey(s.Name+"/"+ph.Name), "levels for %s/%s", s.Name, ph.Name)
-			}
-		}
+		Expect(perf.EnabledScenarios(p, scenarios.All)).To(Equal(lo.Map(scenarios.All, func(s perf.Scenario, _ int) string { return s.Name })))
 		Expect(perf.Validate(p, scenarios.All)).To(Succeed())
 		Expect(perf.CheckEvidence(p)).To(Succeed())
+	})
+	It("slows launches through an EC2NodeClass tag that kwok/ec2 CreateFleet reads", func() {
+		p := performancev2.AWS(env.Clients{})
+		nc := p.NodeClass(&scenarios.PodsOverlappedCreate)
+		p.LaunchDelay(p.NodePool(&scenarios.PodsOverlappedCreate, nc), nc, 30*time.Second)
+		Expect(nc.(*v1.EC2NodeClass).Spec.Tags).To(HaveKeyWithValue(ec2.CreateDelayTagKey, "30s"))
 	})
 	It("captures the AWS SDK metrics its own metric reads", func() {
 		Expect(performancev2.AWS(env.Clients{}).Capture).To(ContainElement("aws_sdk_go_"))

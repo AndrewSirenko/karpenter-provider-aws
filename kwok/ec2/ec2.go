@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/karpenter/kwok/apis/v1alpha1"
 	kwokutils "sigs.k8s.io/karpenter/kwok/utils"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/utils/env"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 
@@ -52,6 +53,10 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instancetype"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
+
+// CreateDelayTagKey is a CreateFleet tag, such as an EC2NodeClass spec.tags entry, whose Go duration CreateFleet
+// waits before returning, like a slow real CreateFleet. It overrides the KWOK_CREATE_DELAY environment variable.
+const CreateDelayTagKey = "karpenter.kwok.sh/create-delay"
 
 type Client struct {
 	ec2.Client
@@ -72,6 +77,8 @@ type Client struct {
 
 	launchTemplates        sync.Map
 	launchTemplateNameToID sync.Map
+
+	createDelay time.Duration
 }
 
 func NewClient(region, namespace string, ec2Client *ec2.Client, rateLimiterProvider RateLimiterProvider, strategy strategy.Strategy, kubeClient client.Client, clk clock.Clock) *Client {
@@ -111,6 +118,8 @@ func NewClient(region, namespace string, ec2Client *ec2.Client, rateLimiterProvi
 
 		launchTemplates:        sync.Map{},
 		launchTemplateNameToID: sync.Map{},
+
+		createDelay: env.WithDefaultDuration("KWOK_CREATE_DELAY", 0),
 	}
 	return c
 }
@@ -382,6 +391,31 @@ func mergeTags(existing, tags []ec2types.Tag) []ec2types.Tag {
 }
 
 //nolint:gocyclo
+func (c *Client) waitCreateDelay(ctx context.Context, input *ec2.CreateFleetInput) error {
+	delay := c.createDelay
+	for _, spec := range input.TagSpecifications {
+		if tag, ok := lo.Find(spec.Tags, func(t ec2types.Tag) bool { return lo.FromPtr(t.Key) == CreateDelayTagKey }); ok {
+			d, err := time.ParseDuration(lo.FromPtr(tag.Value))
+			if err != nil {
+				return fmt.Errorf("parsing tag %s, %w", CreateDelayTagKey, err)
+			}
+			delay = d
+			break
+		}
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _ ...func(*ec2.Options)) (*ec2.CreateFleetOutput, error) {
 	<-c.readBackupCompleted
 	if !c.rateLimiterProvider.CreateFleet().TryAccept() {
@@ -399,6 +433,9 @@ func (c *Client) CreateFleet(ctx context.Context, input *ec2.CreateFleetInput, _
 	}
 	if input.TargetCapacitySpecification == nil {
 		return nil, fmt.Errorf("target capacity specification is required")
+	}
+	if err := c.waitCreateDelay(ctx, input); err != nil {
+		return nil, err
 	}
 
 	// Like the real CreateFleet API, consider the overrides of every launch template config, not just the first
