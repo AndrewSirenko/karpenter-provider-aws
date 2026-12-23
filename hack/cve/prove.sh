@@ -12,12 +12,26 @@ trap '[[ ${KEEP:-} == 1 ]] || kind delete cluster --name "$cl" >/dev/null 2>&1' 
 echo "# Proof: $name ($(git -C "$core" log -1 --format='%h %s'))" >"$P"
 
 kind delete cluster --name "$cl" >/dev/null 2>&1 || true
-kind create cluster --name "$cl" --image "${KIND_IMAGE:-kindest/node:v1.34.0}" --wait 180s >"$log" 2>&1
+# cgroup v1 hosts (clouddesktop): systemd driver can't nest kubelet slices in docker, use cgroupfs
+kind create cluster --name "$cl" --image "${KIND_IMAGE:-kindest/node:v1.34.0}" --wait 180s --config - >"$log" 2>&1 <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    failCgroupV1: false
+    cgroupDriver: cgroupfs
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
+      SystemdCgroup = false
+EOF
 kubectl taint nodes "$cl-control-plane" CriticalAddonsOnly:NoSchedule >>"$log"
 (cd "$core" && ./hack/install-kwok.sh) >>"$log" 2>&1
 img=$(cd "$core" && PATH=$(sdk "$core"):$PATH KO_DOCKER_REPO=kind.local KIND_CLUSTER_NAME=$cl gox ko build sigs.k8s.io/karpenter/kwok 2>>"$log")
 kubectl apply -f "$core/kwok/charts/crds" >>"$log"
-helm upgrade --install karpenter "$core/kwok/charts" -n kube-system --skip-crds --wait --timeout 5m \
+read -ra opts <<<"$(make -s -C "$core" --eval 'print-helm-opts: ; @echo $(HELM_OPTS)' print-helm-opts)"   # branch's own feature gates
+helm upgrade --install karpenter "$core/kwok/charts" -n kube-system --skip-crds --wait --timeout 5m "${opts[@]}" \
   --set controller.image.repository="${img%%[:@]*}" --set controller.image.tag=latest \
   --set controller.resources.requests.cpu=200m --set controller.resources.requests.memory=256Mi \
   --set controller.resources.limits.memory=1Gi --set replicas=1 >>"$log" 2>&1
@@ -48,7 +62,8 @@ spec:
       containers: [{name: c, image: registry.k8s.io/pause:3.10, resources: {requests: {cpu: "1"}}}]
 EOF
 step "Scale up: NodeClaims launch and go Ready" bash -c '
-  kubectl scale deploy/inflate --replicas=10 && sleep 5 &&
+  kubectl scale deploy/inflate --replicas=10 &&
+  for i in $(seq 60); do [ -n "$(kubectl get nodeclaims -o name)" ] && break; sleep 2; done &&
   kubectl wait --for=condition=Ready nodeclaims --all --timeout=180s &&
   kubectl wait --for=condition=Available deploy/inflate --timeout=180s &&
   kubectl get nodeclaims -o custom-columns=NAME:.metadata.name,TYPE:.metadata.labels.node\\.kubernetes\\.io/instance-type,READY:.status.conditions[-1].status'
