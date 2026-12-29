@@ -44,3 +44,4 @@ var _ = AfterEach(func() { storage.Env.Cleanup() })
 var _ = AfterEach(func() { storage.Env.AfterEach() })
 
 var _ = storage.RegisterTests()
+var _ = storage.RegisterNodeOverlayTests()
